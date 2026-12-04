@@ -1,4 +1,3 @@
-
 import os
 import re
 import time
@@ -15,7 +14,6 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types, errors
-from google.colab import userdata, files
 
 GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash"]
 
@@ -181,7 +179,6 @@ RSS_SOURCES = [
 # 3. DATA FETCHING HELPERS
 # ==============================================================================
 def get_current_week_mon_sun():
-    """Returns Monday through Sunday dates of the current week in SGT."""
     today = datetime.datetime.now(ZoneInfo("Asia/Singapore")).date()
     monday = today - datetime.timedelta(days=today.weekday())
     sunday = monday + datetime.timedelta(days=6)
@@ -261,7 +258,6 @@ def fetch_fred_series_latest(series_id: str, n: int = 2):
     return df.tail(n)
 
 def compute_fred_monthly_inflation(series_id: str):
-    """Computes latest MoM % and valid 12-month YoY % even if a prior-year month was skipped."""
     df = fetch_fred_series_latest(series_id, n=18)
     df["DATE_DT"] = pd.to_datetime(df["DATE"])
     df = df.sort_values("DATE_DT").reset_index(drop=True)
@@ -371,7 +367,6 @@ def fetch_full_treasury_curve():
     return rows
 
 def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
-    """Pulls live 10Y sovereign yields with multi-layer fallback so all 6 benchmarks always populate."""
     targets = [
         {"name": "US 10Y", "code": "US", "slug": "united-states", "keywords": ["united states", "us 10y", "u.s."]},
         {"name": "OATs 10Y (FR)", "code": "FR", "slug": "france", "keywords": ["france", "oat"]},
@@ -384,7 +379,6 @@ def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
     session = requests.Session()
     session.headers.update(BROWSER_HEADERS)
 
-    # Layer 1: Individual TradingEconomics country bond pages
     for meta in targets:
         try:
             url = f"https://tradingeconomics.com/{meta['slug']}/government-bond-yield"
@@ -415,7 +409,6 @@ def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
         except Exception as e:
             print(f"TE country scrape note ({meta['name']}): {e}")
 
-    # Layer 2: Two-step Grounded Google Search for any missing sovereigns
     if len(scraped) < 6 and api_key:
         missing = [m for m in targets if m["name"] not in scraped]
         missing_labels = [m["name"] for m in missing]
@@ -463,7 +456,6 @@ def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
         except Exception as e:
             print(f"Gemini Search sovereign fallback error: {e}")
 
-    # Layer 3: Guarantee US 10Y from FRED DGS10 if still missing
     if "US 10Y" not in scraped and us_10y_row:
         scraped["US 10Y"] = {
             "name": "US 10Y",
@@ -504,7 +496,6 @@ def get_upcoming_holidays():
     return found
 
 def fetch_raw_rss_and_direct_calendar():
-    """Fetches macro RSS headlines AND structured weekly calendar feed (Monday-Sunday)."""
     articles = []
     for feed_info in RSS_SOURCES:
         try:
@@ -519,7 +510,6 @@ def fetch_raw_rss_and_direct_calendar():
         except Exception:
             pass
 
-    # Primary structured weekly calendar feed (covers full Sun-Sun / Mon-Sun week)
     ff_events = []
     currency_map = {
         "USD": "US",
@@ -587,14 +577,12 @@ def fetch_raw_rss_and_direct_calendar():
     return articles, ff_events
 
 # ==============================================================================
-# 4. TWO-STEP GROUNDED FULL-WEEK (MONDAY-SUNDAY) CALENDAR ENRICHMENT
+# 4. TWO-STEP GROUNDED FULL-WEEK CALENDAR ENRICHMENT
 # ==============================================================================
 def build_weekly_mon_sun_calendar(api_key: str, now_sgt: str, week_info: dict, seed_events: list) -> dict:
-    """Enriches Mon-Sun calendar with actuals, Asia (CN/HK/SG/KR/ID), and speeches without mixing tools + JSON mode."""
     client = genai.Client(api_key=api_key)
     days_str = ", ".join(week_info["days_list"])
 
-    # Step A: Grounded Google Search call (plain text output — never conflicts with tools)
     search_prompt = f"""
 You are an institutional macro desk economist compiling the COMPLETE weekly economic & central bank calendar for {week_info['week_label']}.
 Current timestamp: {now_sgt}.
@@ -605,7 +593,7 @@ We already have these baseline events from the weekly calendar feed:
 
 Using Google Search across Trading Economics and Investing.com for {week_info['monday_str']} through {week_info['sunday_str']}:
 1. Verify and fill in any missing **Actual** results for events that have already occurred prior to {now_sgt} (Mon–Fri).
-2. Add any missing 2-Star / 3-Star economic releases and central bank speeches for **CN, HK, SG, KR, FR, ID, US, EA/EU, JP, GB, CA** across **Monday through Sunday** (including weekend releases such as China CPI/PPI or central bank speeches).
+2. Add any missing 2-Star / 3-Star economic releases and central bank speeches for **CN, HK, SG, KR, FR, ID, US, EA/EU, JP, GB, CA** across **Monday through Sunday**.
 3. Keep every event that already happened earlier in the week — do NOT drop Monday–Thursday events.
 List all events chronologically with Date, Day (Mon-Sun), Time in SGT, Country, Impact (3-Star High / 2-Star Medium / Speech), Status (Released / Upcoming), Event Name, and Actual / Consensus / Previous.
 """
@@ -632,7 +620,6 @@ List all events chronologically with Date, Day (Mon-Sun), Time in SGT, Country, 
         if grounded_notes.strip():
             break
 
-    # Step B: Pure Structured JSON Extraction (no tools attached -> zero 400 errors)
     struct_prompt = f"""
 Convert the verified Monday-to-Sunday economic calendar below into the required JSON schema.
 Week: {week_info['week_label']} ({days_str}).
@@ -678,7 +665,6 @@ GROUNDED SEARCH ENRICHMENT NOTES:
                     print(f"Calendar structuring error ({model_name}): {e}")
                     break
 
-    # Safe fallback using direct seed_events so the table is NEVER empty
     return {
         "calendar_weekly_summary": f"Full Monday–Sunday schedule for {week_info['week_label']} ({len(seed_events)} tracked releases and speeches).",
         "economic_calendar": seed_events
@@ -736,10 +722,13 @@ RAW MARKET SNAPSHOT:
     raise RuntimeError(f"All models failed after retries. Last error: {last_error}")
 
 # ==============================================================================
-# 6. BUILD REPORT & STANDALONE STATIC HTML
+# 6. BUILD REPORT & SAVE TO /dist DIRECTORY
 # ==============================================================================
 def build_report():
-    api_key = userdata.get("GEMINI_API_KEY")
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY environment variable is missing!")
+
     now_sgt = datetime.datetime.now(ZoneInfo("Asia/Singapore")).strftime("%Y-%m-%d %H:%M SGT")
     week_info = get_current_week_mon_sun()
     print(f"[{now_sgt}] Building GHAM Daily Market Brief ({week_info['week_label']})...")
@@ -777,7 +766,6 @@ def build_report():
     holidays_list = get_upcoming_holidays()
     raw_articles, seed_cal_events = fetch_raw_rss_and_direct_calendar()
 
-    # Two-step grounded Mon-Sun calendar synthesis (guaranteed non-empty Mon-Sun coverage)
     weekly_cal_data = build_weekly_mon_sun_calendar(
         api_key=api_key,
         now_sgt=now_sgt,
@@ -820,7 +808,9 @@ def build_report():
         "ai": ai_data
     }
 
-    with open("market_data.json", "w", encoding="utf-8") as f:
+    os.makedirs("dist", exist_ok=True)
+
+    with open("dist/market_data.json", "w", encoding="utf-8") as f:
         json.dump(final_payload, f, indent=2)
 
     html_template = r"""<!DOCTYPE html>
@@ -860,7 +850,6 @@ def build_report():
 <body class="min-h-screen p-4 md:p-6 lg:p-8">
   <div class="max-w-[1440px] mx-auto space-y-6">
 
-    <!-- 1. LIVE SESSION TIMERS (WITH COUNTRY FLAG ICONS) & TRADING HOLIDAYS BAR -->
     <div class="card p-3.5 flex flex-wrap items-center justify-between gap-4 border-slate-800 bg-slate-900/90">
       <div class="flex flex-wrap items-center gap-3 text-xs">
         <div class="flex items-center gap-2 bg-gray-950 px-3 py-1.5 rounded-lg border border-gray-800">
@@ -887,11 +876,9 @@ def build_report():
         </div>
       </div>
 
-      <!-- Trading Holidays Alert -->
       <div id="holidayBanner" class="flex flex-wrap items-center gap-2 text-xs"></div>
     </div>
 
-    <!-- 2. HEADER & OVERNIGHT / MORNING FLASH -->
     <header class="card p-5 border-indigo-500/20 bg-gradient-to-r from-gray-900 via-gray-900 to-slate-900">
       <div class="flex flex-wrap items-center justify-between gap-3 border-b border-gray-800 pb-4">
         <div>
@@ -907,7 +894,6 @@ def build_report():
         </div>
       </div>
 
-      <!-- Concise 2-3 Liner Overnight / Morning Flash -->
       <div class="mt-4 bg-gray-950/70 border border-gray-800 rounded-lg p-3.5">
         <div class="text-[11px] font-bold uppercase tracking-wider text-indigo-400 mb-1">
           Overnight & Morning Flash
@@ -916,7 +902,6 @@ def build_report():
       </div>
     </header>
 
-    <!-- 3. AUTOMATED MARKET CLOSE EXECUTIVE BRIEF CARD -->
     <section class="card p-5 border-l-4 border-l-indigo-500">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div class="flex items-center gap-3">
@@ -928,15 +913,12 @@ def build_report():
       <ul id="execBullets" class="space-y-2 text-sm text-gray-200 list-disc pl-5"></ul>
     </section>
 
-    <!-- 4. KEY MACRO DRIVERS (GDP, CLAIMS, INFLATION [CPI & PCE], TARIFFS, COMMODS, CRYPTO) -->
     <section>
       <h3 class="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-3">Key Macro Drivers (Latest Official Prints & Previous Close)</h3>
       <div id="macroDriversGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3"></div>
     </section>
 
-    <!-- 5. US EQUITY INDEXES (CLOSE, INTRADAY LOW & COLOUR) + SECTORS SLIDER -->
     <section class="grid grid-cols-1 lg:grid-cols-12 gap-6">
-      <!-- US Equities -->
       <div class="card p-5 lg:col-span-7 flex flex-col justify-between">
         <div>
           <h3 class="text-base font-semibold text-white mb-1">Major U.S. Equity Indexes</h3>
@@ -949,7 +931,6 @@ def build_report():
         </div>
       </div>
 
-      <!-- S&P 500 Sectors in Slider Change Format -->
       <div class="card p-5 lg:col-span-5 flex flex-col justify-between">
         <div>
           <div class="flex items-center justify-between mb-1">
@@ -966,7 +947,6 @@ def build_report():
       </div>
     </section>
 
-    <!-- 6. RATES DESK: LEFT = US TREASURY CURVE + TREASURY CURVE & MOVES TABLE; RIGHT = FED + LIVE 10Y SOVEREIGNS -->
     <section class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       <div class="lg:col-span-7 space-y-6">
         <div class="card p-5">
@@ -1022,7 +1002,6 @@ def build_report():
       </div>
     </section>
 
-    <!-- 7. G10 FX RATES & MARKET COLOUR -->
     <section class="card p-5">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div>
@@ -1037,7 +1016,6 @@ def build_report():
       </div>
     </section>
 
-    <!-- 8. GLOBAL EQUITIES MOVEMENT & INSIGHTS -->
     <section class="card p-5">
       <h3 class="text-base font-semibold text-white mb-1">Global Equities Movement & Insights</h3>
       <p class="text-xs text-gray-400 mb-3">Asia-Pacific & European benchmark performance</p>
@@ -1048,7 +1026,6 @@ def build_report():
       </div>
     </section>
 
-    <!-- 9. WEEKLY ECONOMIC & CENTRAL BANK CALENDAR (FULL MONDAY–SUNDAY WEEK) & WHAT TO WATCH NEXT -->
     <section class="grid grid-cols-1 lg:grid-cols-12 gap-6">
       <div class="card p-5 lg:col-span-8">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
@@ -1118,7 +1095,6 @@ def build_report():
         </div>
       </div>
 
-      <!-- What to Watch Next -->
       <div class="card p-5 lg:col-span-4 flex flex-col">
         <h3 class="text-base font-semibold text-white mb-1">What to Watch Next</h3>
         <p class="text-xs text-gray-400 mb-3">Key catalysts segmented by date</p>
@@ -1126,7 +1102,6 @@ def build_report():
       </div>
     </section>
 
-    <!-- 10. CLEANED & DEDUPLICATED GLOBAL MACRO NEWS WIRE -->
     <section class="card p-5">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div>
@@ -1149,9 +1124,6 @@ def build_report():
   <script>
     const dashboardData = __MARKET_DATA_JSON__;
 
-    // =========================================================================
-    // COUNTRY FLAG ICONS (WITH AUTOMATIC CDN FALLBACK)
-    // =========================================================================
     const FLATICON_FLAGS = {
       "US": { flaticon: "https://cdn-icons-png.flaticon.com/512/197/197484.png", iso2: "us" },
       "GB": { flaticon: "https://cdn-icons-png.flaticon.com/512/197/197374.png", iso2: "gb" },
@@ -1174,9 +1146,6 @@ def build_report():
       return `<img src="${entry.flaticon}" onerror="this.onerror=null;this.src='https://flagcdn.com/w40/${entry.iso2}.png'" alt="${code}" class="flag-icon" />`;
     }
 
-    // =========================================================================
-    // LIVE EXCHANGE SESSION COUNTDOWN TIMERS (HK/CN/SG, LONDON, US)
-    // =========================================================================
     function getMarketClock(timeZone, openH, openM, closeH, closeM) {
       const now = new Date();
       const parts = new Intl.DateTimeFormat('en-US', {
@@ -1248,9 +1217,6 @@ def build_report():
     setInterval(updateTimers, 1000);
     updateTimers();
 
-    // =========================================================================
-    // RENDER DASHBOARD SECTIONS
-    // =========================================================================
     let yieldChartInstance = null;
 
     function buildFallbackSectorTakeaway(sectors) {
@@ -1581,12 +1547,10 @@ def build_report():
     safe_json_payload = json.dumps(final_payload).replace("</", "<\\/")
     html_out = html_template.replace("__MARKET_DATA_JSON__", safe_json_payload)
 
-    with open("dashboard.html", "w", encoding="utf-8") as f:
+    with open("dist/index.html", "w", encoding="utf-8") as f:
         f.write(html_out)
 
-    print("Saved market_data.json and standalone dashboard.html successfully!")
-    files.download("market_data.json")
-    files.download("dashboard.html")
+    print("Saved dist/market_data.json and dist/index.html successfully!")
 
 if __name__ == "__main__":
     build_report()
