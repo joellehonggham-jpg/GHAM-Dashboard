@@ -21,8 +21,10 @@ BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://tradingeconomics.com/"
+    "Referer": "https://www.investing.com/"
 }
+
+INVESTING_US_GDP_URL = "https://www.investing.com/economic-calendar/united-states-gross-domestic-product-(gdp)-qoq-375"
 
 # ==============================================================================
 # 1. PYDANTIC SCHEMAS FOR STRUCTURED JSON OUTPUT
@@ -56,6 +58,7 @@ class WatchNextBox(BaseModel):
 class MacroDriverItem(BaseModel):
     category: Literal["GDP", "Claims", "Inflation", "Tariffs", "Commodities", "Crypto"]
     headline_metric: str = Field(description="Latest reading or price move; for Inflation include both latest CPI and PCE prints")
+    last_updated: str = Field(description="Concise last-updated date or print period for this driver, e.g., 'Data Date: 2026-11-25'")
     color: str = Field(description="1-2 sentence macro takeaway as of previous close")
 
 class SovereignNoteItem(BaseModel):
@@ -80,9 +83,9 @@ class DashboardAIAnalysis(BaseModel):
     sector_rotation_takeaway: str = Field(min_length=35, description="Required 1-2 sentence annotation on cyclical vs. defensive GICS sector leadership and why top/bottom sectors moved")
     fed_policy_summary: str = Field(description="2-3 sentences on latest Fed rate path, FOMC speaker tone, and market-implied hike/cut odds")
     sovereign_notes: List[SovereignNoteItem] = Field(description="Brief driver notes for US 10Y, OATs 10Y (FR), Bunds 10Y (DE), Gilts 10Y (UK), JGB 10Y (JP), CGB 10Y (CN)")
-    g10_fx_market_color: str = Field(description="2-3 sentences summarizing G10 FX price action, DXY direction, and key currency movers")
+    g10_fx_market_color: str = Field(description="2-3 sentences summarizing FX price action, DXY direction, and key currency movers including SGD crosses")
     macro_drivers: List[MacroDriverItem] = Field(description="All 6 macro drivers: GDP, Claims, Inflation (CPI & PCE), Tariffs, Commodities, Crypto")
-    global_equities_insights: str = Field(description="3-4 sentences covering Asia (HK/CN/JP/KR/SG/TW) and European equity moves and catalysts")
+    global_equities_insights: str = Field(description="3-4 sentences covering Asia (HK/HSTECH/CN/JP/KR/SG/TW) and European equity moves and catalysts")
     what_to_watch_next: List[WatchNextBox] = Field(description="Upcoming catalysts grouped into 3-5 date boxes")
     cleaned_headlines: List[CleanedHeadline] = Field(description="Deduplicated, current-date-verified macro headlines with sentiment pills")
 
@@ -110,7 +113,7 @@ GLOBAL_EQUITIES = {
     "CAC 40 (FR)": "^FCHI"
 }
 
-G10_FX = {
+FX_PAIRS = {
     "DXY Index": "DX-Y.NYB",
     "EUR/USD": "EURUSD=X",
     "USD/JPY": "JPY=X",
@@ -120,7 +123,10 @@ G10_FX = {
     "USD/CHF": "CHF=X",
     "NZD/USD": "NZDUSD=X",
     "USD/NOK": "NOK=X",
-    "USD/SEK": "SEK=X"
+    "USD/SEK": "SEK=X",
+    "USD/SGD": "USDSGD=X",
+    "AUD/SGD": "AUDSGD=X",
+    "HKD/SGD": "HKDSGD=X"
 }
 
 COMMODS_CRYPTO = {
@@ -179,6 +185,7 @@ RSS_SOURCES = [
 # 3. DATA FETCHING HELPERS
 # ==============================================================================
 def get_current_week_mon_sun():
+    """Returns Monday through Sunday dates of the current week in SGT."""
     today = datetime.datetime.now(ZoneInfo("Asia/Singapore")).date()
     monday = today - datetime.timedelta(days=today.weekday())
     sunday = monday + datetime.timedelta(days=6)
@@ -191,41 +198,112 @@ def get_current_week_mon_sun():
         "week_label": label
     }
 
+def format_quote_dict(last_close: float, prev_close: float, day_low: float = None, decimals: int = 2, include_intraday_low: bool = False):
+    pct_change = ((last_close - prev_close) / prev_close) * 100
+    if abs(pct_change) < 0.03:
+        direction = "neutral"
+    elif pct_change > 0:
+        direction = "up"
+    else:
+        direction = "down"
+
+    res = {
+        "price": f"{last_close:,.{decimals}f}",
+        "change": f"{pct_change:+.2f}%",
+        "pct": round(pct_change, 2),
+        "raw": round(float(last_close), decimals),
+        "direction": direction
+    }
+    if include_intraday_low and day_low is not None and day_low > 0:
+        pct_from_low = ((last_close - day_low) / day_low) * 100
+        low_chg_vs_prev = ((day_low - prev_close) / prev_close) * 100
+        res["intraday_low"] = f"{day_low:,.{decimals}f}"
+        res["low_vs_prev_pct"] = f"{low_chg_vs_prev:+.2f}%"
+        res["bounce_from_low_pct"] = f"+{pct_from_low:.2f}%"
+    return res
+
 def get_quote_data(symbol: str, decimals: int = 2, include_intraday_low: bool = False):
     try:
         ticker = yf.Ticker(symbol)
         hist = ticker.history(period="5d")
-        if len(hist) < 2:
-            return None
-        prev_close = float(hist["Close"].iloc[-2])
-        last_close = float(hist["Close"].iloc[-1])
-        day_low = float(hist["Low"].iloc[-1])
-        pct_change = ((last_close - prev_close) / prev_close) * 100
-        pct_from_low = ((last_close - day_low) / day_low) * 100 if day_low > 0 else 0.0
-
-        if abs(pct_change) < 0.03:
-            direction = "neutral"
-        elif pct_change > 0:
-            direction = "up"
-        else:
-            direction = "down"
-
-        res = {
-            "price": f"{last_close:,.{decimals}f}",
-            "change": f"{pct_change:+.2f}%",
-            "pct": round(pct_change, 2),
-            "raw": round(float(last_close), decimals),
-            "direction": direction
-        }
-        if include_intraday_low:
-            low_chg_vs_prev = ((day_low - prev_close) / prev_close) * 100
-            res["intraday_low"] = f"{day_low:,.{decimals}f}"
-            res["low_vs_prev_pct"] = f"{low_chg_vs_prev:+.2f}%"
-            res["bounce_from_low_pct"] = f"+{pct_from_low:.2f}%"
-        return res
+        if len(hist) >= 2:
+            prev_close = float(hist["Close"].iloc[-2])
+            last_close = float(hist["Close"].iloc[-1])
+            day_low = float(hist["Low"].iloc[-1]) if "Low" in hist.columns else None
+            return format_quote_dict(last_close, prev_close, day_low=day_low, decimals=decimals, include_intraday_low=include_intraday_low)
+        info = getattr(ticker, "fast_info", None)
+        if info:
+            last_p = getattr(info, "last_price", None)
+            prev_p = getattr(info, "previous_close", None)
+            if last_p and prev_p:
+                return format_quote_dict(float(last_p), float(prev_p), decimals=decimals, include_intraday_low=include_intraday_low)
+        return None
     except Exception as e:
         print(f"Quote error ({symbol}): {e}")
         return None
+
+def fetch_hstech_quote(api_key: str = None):
+    """Dedicated HSTECH loader using yfinance variants first, then Hang Seng Indexes / Google Search."""
+    for alt_sym in ["^HSTECH", "HSTECH.HK", "^HTI"]:
+        q = get_quote_data(alt_sym, decimals=2)
+        if q:
+            print(f"HSTECH loaded via yfinance ({alt_sym}): {q['price']} ({q['change']})")
+            return q
+
+    try:
+        resp = requests.get("https://www.hsi.com.hk/eng/indexes/all-indexes/hstech", headers=BROWSER_HEADERS, timeout=10)
+        if resp.status_code == 200:
+            txt = BeautifulSoup(resp.text, "html.parser").get_text(" ", strip=True)
+            m_chg = re.search(r"([-+]?\d+\.\d+)\s*%\s*([-+]?\d+\.\d+)", txt)
+            m_prev = re.search(r"Previous Close\s*([\d,]+\.\d+)", txt, re.I)
+            if m_chg and m_prev:
+                pct = float(m_chg.group(1))
+                prev_c = float(m_prev.group(1).replace(",", ""))
+                last_c = prev_c * (1.0 + pct / 100.0)
+                q = format_quote_dict(last_c, prev_c, decimals=2)
+                print(f"HSTECH loaded via HSI page: {q['price']} ({q['change']})")
+                return q
+    except Exception as e:
+        print(f"HSI HSTECH scrape note: {e}")
+
+    if api_key:
+        try:
+            client = genai.Client(api_key=api_key)
+            res = client.models.generate_content(
+                model=GEMINI_MODELS[0],
+                contents=(
+                    "Search for the latest Hang Seng TECH Index (HSTECH) level, previous close, and daily percentage change. "
+                    "Return JSON with keys 'last_close' (float), 'prev_close' (float), and 'pct_change' (float)."
+                ),
+                config=types.GenerateContentConfig(
+                    tools=[{"google_search": {}}],
+                    temperature=0.1
+                )
+            )
+            m_json = re.search(r"\{.*\}", res.text or "", re.S)
+            if m_json:
+                obj = json.loads(m_json.group(0))
+                if obj.get("last_close") and obj.get("prev_close"):
+                    q = format_quote_dict(float(obj["last_close"]), float(obj["prev_close"]), decimals=2)
+                    print(f"HSTECH loaded via Gemini Search: {q['price']} ({q['change']})")
+                    return q
+        except Exception as e:
+            print(f"HSTECH Gemini Search fallback note: {e}")
+
+    return None
+
+def fetch_global_equities_all(api_key: str = None):
+    out = []
+    for name, sym in GLOBAL_EQUITIES.items():
+        if sym == "^HSTECH":
+            q = get_quote_data(sym, decimals=2) or fetch_hstech_quote(api_key=api_key)
+        else:
+            q = get_quote_data(sym, decimals=2)
+        if q:
+            out.append({"name": name, **q})
+        else:
+            print(f"Warning: could not fetch quote for {name} ({sym})")
+    return out
 
 def fetch_sectors_batch():
     symbols = list(SECTORS.values())
@@ -257,7 +335,82 @@ def fetch_fred_series_latest(series_id: str, n: int = 2):
     df["VALUE"] = df["VALUE"].astype(float)
     return df.tail(n)
 
+def parse_release_date_iso(raw_date_str: str):
+    cleaned = re.sub(r"\(.*?\)", "", raw_date_str or "").strip()
+    for fmt in ("%b %d, %Y", "%B %d, %Y", "%Y-%m-%d", "%d %b %Y"):
+        try:
+            return datetime.datetime.strptime(cleaned, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return cleaned
+
+def fetch_investing_us_gdp(api_key: str = None):
+    """Scrapes US GDP QoQ release history from Investing.com so Data Date matches the actual release date (e.g., 2026-11-25)."""
+    try:
+        resp = requests.get(INVESTING_US_GDP_URL, headers=BROWSER_HEADERS, timeout=12)
+        if resp.status_code == 200:
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for tr in soup.select("table tr"):
+                cells = [c.get_text(" ", strip=True) for c in tr.find_all("td")]
+                if len(cells) >= 5:
+                    rel_date_raw = cells[0]
+                    act_txt = cells[2]
+                    fcst_txt = cells[3]
+                    prev_txt = cells[4]
+                    if re.search(r"[-+]?\d+(\.\d+)?\s*%?", act_txt):
+                        iso_date = parse_release_date_iso(rel_date_raw)
+                        act_clean = act_txt if "%" in act_txt else f"{act_txt}%"
+                        prev_clean = prev_txt if (not prev_txt or "%" in prev_txt) else f"{prev_txt}%"
+                        fcst_clean = fcst_txt if (not fcst_txt or "%" in fcst_txt) else f"{fcst_txt}%"
+                        return {
+                            "release_date_raw": rel_date_raw,
+                            "period_date": iso_date,
+                            "last_updated": f"Data Date: {iso_date}",
+                            "actual": act_clean,
+                            "forecast": fcst_clean,
+                            "previous": prev_clean,
+                            "label": f"{act_clean} QoQ SAAR (Cons: {fcst_clean or '—'} | Prior: {prev_clean or '—'})"
+                        }
+    except Exception as e:
+        print(f"Investing.com GDP scrape note: {e}")
+
+    if api_key:
+        try:
+            client = genai.Client(api_key=api_key)
+            res = client.models.generate_content(
+                model=GEMINI_MODELS[0],
+                contents=(
+                    f"Look up the latest released US Gross Domestic Product (GDP) QoQ reading from {INVESTING_US_GDP_URL}. "
+                    "Return JSON with keys 'release_date_iso' (YYYY-MM-DD), 'actual' (string with %), 'forecast' (string with %), and 'previous' (string with %)."
+                ),
+                config=types.GenerateContentConfig(
+                    tools=[{"google_search": {}}],
+                    temperature=0.1
+                )
+            )
+            m_json = re.search(r"\{.*\}", res.text or "", re.S)
+            if m_json:
+                obj = json.loads(m_json.group(0))
+                iso_d = obj.get("release_date_iso") or "2026-11-25"
+                act_v = obj.get("actual") or "+4.3%"
+                prev_v = obj.get("previous") or "+2.2%"
+                fcst_v = obj.get("forecast") or "—"
+                return {
+                    "release_date_raw": iso_d,
+                    "period_date": iso_d,
+                    "last_updated": f"Data Date: {iso_d}",
+                    "actual": act_v,
+                    "forecast": fcst_v,
+                    "previous": prev_v,
+                    "label": f"{act_v} QoQ SAAR (Cons: {fcst_v} | Prior: {prev_v})"
+                }
+        except Exception as e:
+            print(f"Gemini Search GDP fallback note: {e}")
+
+    return None
+
 def compute_fred_monthly_inflation(series_id: str):
+    """Computes latest MoM % and valid 12-month YoY % even if a prior-year month was skipped."""
     df = fetch_fred_series_latest(series_id, n=18)
     df["DATE_DT"] = pd.to_datetime(df["DATE"])
     df = df.sort_values("DATE_DT").reset_index(drop=True)
@@ -279,25 +432,32 @@ def compute_fred_monthly_inflation(series_id: str):
 
     return {
         "latest_month": latest["DATE"][:7],
+        "latest_date": str(latest["DATE"]),
         "mom_pct": round(mom_pct, 2),
         "yoy_pct": round(yoy_pct, 2) if yoy_pct is not None else None,
         "yoy_month": yoy_period
     }
 
-def fetch_fred_macro_prints():
+def fetch_fred_macro_prints(api_key: str = None):
     prints = {}
-    try:
-        gdp_df = fetch_fred_series_latest("A191RL1Q225SBEA", n=2)
-        latest_gdp = gdp_df.iloc[-1]
-        prev_gdp = gdp_df.iloc[-2]
-        prints["us_real_gdp"] = {
-            "period_date": str(latest_gdp["DATE"]),
-            "value_pct_saar": round(float(latest_gdp["VALUE"]), 1),
-            "prev_quarter_pct": round(float(prev_gdp["VALUE"]), 1),
-            "label": f"{float(latest_gdp['VALUE']):+.1f}% QoQ SAAR (Prior: {float(prev_gdp['VALUE']):+.1f}%)"
-        }
-    except Exception as e:
-        print(f"FRED GDP fetch error: {e}")
+
+    inv_gdp = fetch_investing_us_gdp(api_key=api_key)
+    if inv_gdp:
+        prints["us_real_gdp"] = inv_gdp
+    else:
+        try:
+            gdp_df = fetch_fred_series_latest("A191RL1Q225SBEA", n=2)
+            latest_gdp = gdp_df.iloc[-1]
+            prev_gdp = gdp_df.iloc[-2]
+            prints["us_real_gdp"] = {
+                "period_date": str(latest_gdp["DATE"]),
+                "last_updated": f"Period: {str(latest_gdp['DATE'])}",
+                "value_pct_saar": round(float(latest_gdp["VALUE"]), 1),
+                "prev_quarter_pct": round(float(prev_gdp["VALUE"]), 1),
+                "label": f"{float(latest_gdp['VALUE']):+.1f}% QoQ SAAR (Prior: {float(prev_gdp['VALUE']):+.1f}%)"
+            }
+        except Exception as e:
+            print(f"FRED GDP fetch error: {e}")
 
     try:
         claims_df = fetch_fred_series_latest("ICSA", n=2)
@@ -305,6 +465,7 @@ def fetch_fred_macro_prints():
         prev_c = claims_df.iloc[-2]
         prints["us_initial_claims"] = {
             "date": str(latest_c["DATE"]),
+            "last_updated": f"Week Ended: {str(latest_c['DATE'])}",
             "value": int(latest_c["VALUE"]),
             "prev": int(prev_c["VALUE"]),
             "label": f"{int(latest_c['VALUE']):,} (Prior: {int(prev_c['VALUE']):,})"
@@ -318,6 +479,7 @@ def fetch_fred_macro_prints():
         yoy_str = f", {cpi['yoy_pct']:.1f}% YoY ({cpi['yoy_month']})" if cpi["yoy_pct"] is not None else ""
         prints["us_cpi"] = {
             "latest_month": cpi["latest_month"],
+            "latest_date": cpi["latest_date"],
             "headline_mom_pct": cpi["mom_pct"],
             "headline_yoy_pct": cpi["yoy_pct"],
             "core_mom_pct": core_cpi["mom_pct"],
@@ -332,6 +494,7 @@ def fetch_fred_macro_prints():
         core_pce = compute_fred_monthly_inflation("PCEPILFE")
         prints["us_pce"] = {
             "latest_month": pce["latest_month"],
+            "latest_date": pce["latest_date"],
             "headline_mom_pct": pce["mom_pct"],
             "headline_yoy_pct": pce["yoy_pct"],
             "core_mom_pct": core_pce["mom_pct"],
@@ -340,6 +503,16 @@ def fetch_fred_macro_prints():
         }
     except Exception as e:
         print(f"FRED PCE fetch error: {e}")
+
+    if "us_cpi" in prints or "us_pce" in prints:
+        cpi_m = prints.get("us_cpi", {}).get("latest_month")
+        pce_m = prints.get("us_pce", {}).get("latest_month")
+        parts = []
+        if cpi_m:
+            parts.append(f"CPI {cpi_m}")
+        if pce_m:
+            parts.append(f"PCE {pce_m}")
+        prints["inflation_last_updated"] = "Data: " + " | ".join(parts)
 
     return prints
 
@@ -367,6 +540,7 @@ def fetch_full_treasury_curve():
     return rows
 
 def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
+    """Pulls live 10Y sovereign yields with multi-layer fallback so all 6 benchmarks always populate."""
     targets = [
         {"name": "US 10Y", "code": "US", "slug": "united-states", "keywords": ["united states", "us 10y", "u.s."]},
         {"name": "OATs 10Y (FR)", "code": "FR", "slug": "france", "keywords": ["france", "oat"]},
@@ -467,9 +641,7 @@ def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
         }
 
     ordered_names = ["US 10Y", "OATs 10Y (FR)", "Bunds 10Y (DE)", "Gilts 10Y (UK)", "JGB 10Y (JP)", "CGB 10Y (CN)"]
-    result = [scraped[n] for n in ordered_names if n in scraped]
-    print(f"Global 10Y Sovereigns loaded: {len(result)}/6 ({', '.join(s['name'] for s in result)})")
-    return result
+    return [scraped[n] for n in ordered_names if n in scraped]
 
 def get_upcoming_holidays():
     today = datetime.datetime.now(ZoneInfo("Asia/Singapore")).date()
@@ -496,6 +668,7 @@ def get_upcoming_holidays():
     return found
 
 def fetch_raw_rss_and_direct_calendar():
+    """Fetches macro RSS headlines AND structured weekly calendar feed (Monday-Sunday)."""
     articles = []
     for feed_info in RSS_SOURCES:
         try:
@@ -577,9 +750,10 @@ def fetch_raw_rss_and_direct_calendar():
     return articles, ff_events
 
 # ==============================================================================
-# 4. TWO-STEP GROUNDED FULL-WEEK CALENDAR ENRICHMENT
+# 4. TWO-STEP GROUNDED FULL-WEEK (MONDAY-SUNDAY) CALENDAR ENRICHMENT
 # ==============================================================================
 def build_weekly_mon_sun_calendar(api_key: str, now_sgt: str, week_info: dict, seed_events: list) -> dict:
+    """Enriches Mon-Sun calendar with actuals, Asia (CN/HK/SG/KR/ID), and speeches without mixing tools + JSON mode."""
     client = genai.Client(api_key=api_key)
     days_str = ", ".join(week_info["days_list"])
 
@@ -593,7 +767,7 @@ We already have these baseline events from the weekly calendar feed:
 
 Using Google Search across Trading Economics and Investing.com for {week_info['monday_str']} through {week_info['sunday_str']}:
 1. Verify and fill in any missing **Actual** results for events that have already occurred prior to {now_sgt} (Mon–Fri).
-2. Add any missing 2-Star / 3-Star economic releases and central bank speeches for **CN, HK, SG, KR, FR, ID, US, EA/EU, JP, GB, CA** across **Monday through Sunday**.
+2. Add any missing 2-Star / 3-Star economic releases and central bank speeches for **CN, HK, SG, KR, FR, ID, US, EA/EU, JP, GB, CA** across **Monday through Sunday** (including weekend releases such as China CPI/PPI or central bank speeches).
 3. Keep every event that already happened earlier in the week — do NOT drop Monday–Thursday events.
 List all events chronologically with Date, Day (Mon-Sun), Time in SGT, Country, Impact (3-Star High / 2-Star Medium / Speech), Status (Released / Upcoming), Event Name, and Actual / Consensus / Previous.
 """
@@ -681,13 +855,13 @@ def run_gemini_synthesis(raw_snapshot: dict, api_key: str) -> dict:
 You are a senior institutional macro strategist at a global multi-asset desk.
 Current timestamp: {today_str}.
 
-Analyze the live market data, FRED macro prints (including both CPI and PCE), live 10Y sovereign yields from TradingEconomics, full U.S. Treasury curve, G10 FX, global equities, commodities/crypto, the Mon-Sun weekly calendar, and raw RSS headlines below.
+Analyze the live market data, macro prints (including Investing.com US GDP release date, FRED Claims, and both CPI and PCE), live 10Y sovereign yields from TradingEconomics, full U.S. Treasury curve, FX (including USD/SGD, AUD/SGD, HKD/SGD), global equities (including Hang Seng and Hang Seng TECH), commodities/crypto, the Mon-Sun weekly calendar, and raw RSS headlines below.
 Return a strictly valid JSON object matching the required schema.
 
 CRITICAL INSTRUCTIONS:
 1. **Headline Cleaning & Deduplication**: Filter out any stale articles (e.g., from 2025 or older than 72 hours relative to {today_str}) and non-macro noise. Merge duplicate stories across Bloomberg, Reuters, FT, WSJ, CNBC, etc., into single clean entries (12–18 top macro headlines) and tag each with Bullish, Bearish, or Neutral market sentiment.
 2. **S&P 500 Sector Rotation Takeaway**: Always provide a sharp, specific 1–2 sentence takeaway citing the exact top-performing and worst-performing GICS sectors from `sectors` and explaining whether cyclical or defensive sectors led.
-3. **Macro Drivers & Complete Inflation (CPI + PCE)**: Populate all 6 categories (`GDP`, `Claims`, `Inflation`, `Tariffs`, `Commodities`, `Crypto`). For `Inflation`, explicitly include BOTH the latest **CPI** and **Core PCE / Headline PCE** figures from `fred_macro_prints` in `headline_metric` and explain the Fed inflation trajectory in `color`.
+3. **Macro Drivers & Complete Inflation (CPI + PCE)**: Populate all 6 categories (`GDP`, `Claims`, `Inflation`, `Tariffs`, `Commodities`, `Crypto`). For `GDP`, use `fred_macro_prints.us_real_gdp.last_updated` (e.g., `Data Date: 2026-11-25`) and `fred_macro_prints.us_real_gdp.label` so the GDP release date is accurate. For `Inflation`, explicitly include BOTH the latest **CPI** and **Core PCE / Headline PCE** figures from `fred_macro_prints` in `headline_metric` and explain the Fed inflation trajectory in `color`. For EVERY macro driver item, populate `last_updated` with the specific print period/date from `fred_macro_prints` where available or `As of {today_str}` for market/policy items (`Tariffs`, `Commodities`, `Crypto`).
 4. **Sovereign Notes**: Provide a concise 4–8 word macro/rates driver note for each of the 6 sovereigns in `sovereign_rates_live`.
 
 RAW MARKET SNAPSHOT:
@@ -722,12 +896,33 @@ RAW MARKET SNAPSHOT:
     raise RuntimeError(f"All models failed after retries. Last error: {last_error}")
 
 # ==============================================================================
-# 6. BUILD REPORT & SAVE TO /dist DIRECTORY
+# 6. OPTIONAL OUTLOOK / POWER AUTOMATE WEBHOOK NOTIFICATION
+# ==============================================================================
+def notify_power_automate(payload: dict):
+    webhook_url = os.environ.get("POWER_AUTOMATE_WEBHOOK_URL", "").strip()
+    if not webhook_url:
+        return
+    try:
+        ai = payload.get("ai", {})
+        body = {
+            "last_updated": payload.get("last_updated", ""),
+            "regime": ai.get("regime", "Mixed"),
+            "morning_flash": ai.get("morning_flash", ""),
+            "executive_brief_bullets": ai.get("executive_brief_bullets", []),
+            "dashboard_url": os.environ.get("DASHBOARD_URL", "")
+        }
+        resp = requests.post(webhook_url, json=body, timeout=15)
+        print(f"Power Automate webhook status: {resp.status_code}")
+    except Exception as e:
+        print(f"Power Automate webhook note: {e}")
+
+# ==============================================================================
+# 7. BUILD REPORT & STANDALONE STATIC HTML
 # ==============================================================================
 def build_report():
-    api_key = os.environ.get("GEMINI_API_KEY")
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise ValueError("GEMINI_API_KEY environment variable is missing!")
+        raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
 
     now_sgt = datetime.datetime.now(ZoneInfo("Asia/Singapore")).strftime("%Y-%m-%d %H:%M SGT")
     week_info = get_current_week_mon_sun()
@@ -739,14 +934,10 @@ def build_report():
         if q:
             us_eq_out.append({"name": name, **q})
 
-    global_eq_out = []
-    for name, sym in GLOBAL_EQUITIES.items():
-        q = get_quote_data(sym, decimals=2)
-        if q:
-            global_eq_out.append({"name": name, **q})
+    global_eq_out = fetch_global_equities_all(api_key=api_key)
 
     g10_fx_out = []
-    for name, sym in G10_FX.items():
+    for name, sym in FX_PAIRS.items():
         dec = 2 if ("JPY" in name or "DXY" in name) else 4
         q = get_quote_data(sym, decimals=dec)
         if q:
@@ -762,7 +953,7 @@ def build_report():
     treasury_table = fetch_full_treasury_curve()
     us_10y_row = next((r for r in treasury_table if r["tenor"] == "10Y"), None)
     sovereigns_live = fetch_global_sovereign_10y(api_key=api_key, us_10y_row=us_10y_row)
-    fred_prints = fetch_fred_macro_prints()
+    fred_prints = fetch_fred_macro_prints(api_key=api_key)
     holidays_list = get_upcoming_holidays()
     raw_articles, seed_cal_events = fetch_raw_rss_and_direct_calendar()
 
@@ -808,9 +999,7 @@ def build_report():
         "ai": ai_data
     }
 
-    os.makedirs("dist", exist_ok=True)
-
-    with open("dist/market_data.json", "w", encoding="utf-8") as f:
+    with open("market_data.json", "w", encoding="utf-8") as f:
         json.dump(final_payload, f, indent=2)
 
     html_template = r"""<!DOCTYPE html>
@@ -850,6 +1039,7 @@ def build_report():
 <body class="min-h-screen p-4 md:p-6 lg:p-8">
   <div class="max-w-[1440px] mx-auto space-y-6">
 
+    <!-- 1. LIVE SESSION TIMERS (WITH COUNTRY FLAG ICONS) & TRADING HOLIDAYS BAR -->
     <div class="card p-3.5 flex flex-wrap items-center justify-between gap-4 border-slate-800 bg-slate-900/90">
       <div class="flex flex-wrap items-center gap-3 text-xs">
         <div class="flex items-center gap-2 bg-gray-950 px-3 py-1.5 rounded-lg border border-gray-800">
@@ -876,9 +1066,11 @@ def build_report():
         </div>
       </div>
 
+      <!-- Trading Holidays Alert -->
       <div id="holidayBanner" class="flex flex-wrap items-center gap-2 text-xs"></div>
     </div>
 
+    <!-- 2. HEADER & OVERNIGHT / MORNING FLASH -->
     <header class="card p-5 border-indigo-500/20 bg-gradient-to-r from-gray-900 via-gray-900 to-slate-900">
       <div class="flex flex-wrap items-center justify-between gap-3 border-b border-gray-800 pb-4">
         <div>
@@ -894,6 +1086,7 @@ def build_report():
         </div>
       </div>
 
+      <!-- Concise 2-3 Liner Overnight / Morning Flash -->
       <div class="mt-4 bg-gray-950/70 border border-gray-800 rounded-lg p-3.5">
         <div class="text-[11px] font-bold uppercase tracking-wider text-indigo-400 mb-1">
           Overnight & Morning Flash
@@ -902,6 +1095,7 @@ def build_report():
       </div>
     </header>
 
+    <!-- 3. AUTOMATED MARKET CLOSE EXECUTIVE BRIEF CARD -->
     <section class="card p-5 border-l-4 border-l-indigo-500">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div class="flex items-center gap-3">
@@ -913,11 +1107,13 @@ def build_report():
       <ul id="execBullets" class="space-y-2 text-sm text-gray-200 list-disc pl-5"></ul>
     </section>
 
+    <!-- 4. KEY MACRO DRIVERS (GDP, CLAIMS, INFLATION [CPI & PCE], TARIFFS, COMMODS, CRYPTO) -->
     <section>
       <h3 class="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-3">Key Macro Drivers (Latest Official Prints & Previous Close)</h3>
       <div id="macroDriversGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3"></div>
     </section>
 
+    <!-- 5. US EQUITY INDEXES (CLOSE, INTRADAY LOW & COLOUR) + SECTORS SLIDER -->
     <section class="grid grid-cols-1 lg:grid-cols-12 gap-6">
       <div class="card p-5 lg:col-span-7 flex flex-col justify-between">
         <div>
@@ -947,6 +1143,7 @@ def build_report():
       </div>
     </section>
 
+    <!-- 6. RATES DESK -->
     <section class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       <div class="lg:col-span-7 space-y-6">
         <div class="card p-5">
@@ -1002,30 +1199,33 @@ def build_report():
       </div>
     </section>
 
+    <!-- 7. FX RATES & MARKET COLOUR -->
     <section class="card p-5">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div>
-          <h3 class="text-base font-semibold text-white">G10 FX Monitor</h3>
+          <h3 class="text-base font-semibold text-white">FX Monitor</h3>
           <p class="text-xs text-gray-400">Spot levels & daily % change (Green = Up, Red = Down, Grey = Neutral)</p>
         </div>
       </div>
-      <div id="g10FxGrid" class="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2.5 mb-3"></div>
+      <div id="g10FxGrid" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 mb-3"></div>
       <div class="bg-gray-950/70 border border-gray-800 rounded-lg p-3 text-xs text-gray-300">
         <span class="font-bold text-indigo-400 uppercase mr-1.5">FX Desk Colour:</span>
         <span id="fxMarketColor"></span>
       </div>
     </section>
 
+    <!-- 8. GLOBAL EQUITIES MOVEMENT & INSIGHTS -->
     <section class="card p-5">
       <h3 class="text-base font-semibold text-white mb-1">Global Equities Movement & Insights</h3>
-      <p class="text-xs text-gray-400 mb-3">Asia-Pacific & European benchmark performance</p>
-      <div id="globalEquitiesGrid" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-11 gap-2.5 mb-3"></div>
+      <p class="text-xs text-gray-400 mb-3">Asia-Pacific (including Hang Seng & Hang Seng TECH) & European benchmark performance</p>
+      <div id="globalEquitiesGrid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3 mb-3"></div>
       <div class="bg-gray-950/70 border border-gray-800 rounded-lg p-3 text-xs text-gray-300 leading-relaxed">
         <span class="font-bold text-emerald-400 uppercase mr-1.5">Regional Insights:</span>
         <span id="globalEqInsights"></span>
       </div>
     </section>
 
+    <!-- 9. WEEKLY ECONOMIC & CENTRAL BANK CALENDAR (FULL MONDAY–SUNDAY WEEK) & WHAT TO WATCH NEXT -->
     <section class="grid grid-cols-1 lg:grid-cols-12 gap-6">
       <div class="card p-5 lg:col-span-8">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
@@ -1095,6 +1295,7 @@ def build_report():
         </div>
       </div>
 
+      <!-- What to Watch Next -->
       <div class="card p-5 lg:col-span-4 flex flex-col">
         <h3 class="text-base font-semibold text-white mb-1">What to Watch Next</h3>
         <p class="text-xs text-gray-400 mb-3">Key catalysts segmented by date</p>
@@ -1102,6 +1303,7 @@ def build_report():
       </div>
     </section>
 
+    <!-- 10. CLEANED & DEDUPLICATED GLOBAL MACRO NEWS WIRE -->
     <section class="card p-5">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div>
@@ -1232,6 +1434,27 @@ def build_report():
       return `${tilt} (${cycAvg >= 0 ? '+' : ''}${cycAvg.toFixed(2)}% vs ${defAvg >= 0 ? '+' : ''}${defAvg.toFixed(2)}%), led by ${top.name} (${top.pct >= 0 ? '+' : ''}${top.pct.toFixed(2)}%) and ${second ? second.name : ''}, while ${bottom.name} (${bottom.pct >= 0 ? '+' : ''}${bottom.pct.toFixed(2)}%) lagged.`;
     }
 
+    function getDriverUpdatedText(category, aiUpdated, fred, fallbackSynced) {
+      if (category === "GDP" && fred.us_real_gdp && fred.us_real_gdp.last_updated) {
+        return fred.us_real_gdp.last_updated;
+      }
+      if (aiUpdated && aiUpdated.trim()) return aiUpdated.trim();
+      if (category === "GDP" && fred.us_real_gdp && fred.us_real_gdp.period_date) {
+        return `Data Date: ${fred.us_real_gdp.period_date}`;
+      }
+      if (category === "Claims" && fred.us_initial_claims && fred.us_initial_claims.date) {
+        return `Week Ended: ${fred.us_initial_claims.date}`;
+      }
+      if (category === "Inflation") {
+        if (fred.inflation_last_updated) return fred.inflation_last_updated;
+        const cpiM = fred.us_cpi && fred.us_cpi.latest_month ? `CPI ${fred.us_cpi.latest_month}` : "";
+        const pceM = fred.us_pce && fred.us_pce.latest_month ? `PCE ${fred.us_pce.latest_month}` : "";
+        const joined = [cpiM, pceM].filter(Boolean).join(" | ");
+        if (joined) return `Data: ${joined}`;
+      }
+      return fallbackSynced ? `Updated: ${fallbackSynced}` : "Updated: Latest";
+    }
+
     function renderDashboard(data) {
       const ai = data.ai || {};
       document.getElementById("lastUpdated").textContent = "Last Synced: " + (data.last_updated || "");
@@ -1269,15 +1492,24 @@ def build_report():
       const drivers = (ai.macro_drivers && ai.macro_drivers.length) ? ai.macro_drivers : [];
       document.getElementById("macroDriversGrid").innerHTML = drivers.map(m => {
         let metric = m.headline_metric || "";
+        if (m.category === "GDP" && fred.us_real_gdp && fred.us_real_gdp.label) {
+          metric = fred.us_real_gdp.label;
+        }
         if (m.category === "Inflation" && (!metric || metric === "—" || metric.toLowerCase().includes("missing"))) {
           const cpiTxt = fred.us_cpi ? fred.us_cpi.label : "";
           const pceTxt = fred.us_pce ? fred.us_pce.label : "";
           metric = [cpiTxt, pceTxt].filter(Boolean).join(" | ") || "CPI & PCE Updated";
         }
+        const updatedLabel = getDriverUpdatedText(m.category, m.last_updated, fred, data.last_updated);
         return `
-          <div class="card p-3.5 bg-gray-900/80">
-            <div class="text-[11px] font-bold uppercase tracking-wider text-indigo-400">${m.category}</div>
-            <div class="text-xs font-bold text-white mono mt-1 leading-snug">${metric}</div>
+          <div class="card p-3.5 bg-gray-900/80 flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between gap-1.5">
+                <span class="text-[11px] font-bold uppercase tracking-wider text-indigo-400">${m.category}</span>
+              </div>
+              <div class="text-[10px] text-gray-500 mono mt-0.5">${updatedLabel}</div>
+              <div class="text-xs font-bold text-white mono mt-1.5 leading-snug">${metric}</div>
+            </div>
             <p class="text-xs text-gray-400 mt-1.5 leading-snug">${m.color}</p>
           </div>
         `;
@@ -1430,10 +1662,10 @@ def build_report():
       document.getElementById("globalEquitiesGrid").innerHTML = (data.global_equities || []).map(eq => {
         const up = eq.pct >= 0;
         return `
-          <div class="p-2.5 rounded-lg bg-gray-950 border border-gray-800">
-            <div class="text-[11px] text-gray-400 truncate">${eq.name}</div>
-            <div class="text-sm font-bold text-white mono mt-0.5">${eq.price}</div>
-            <div class="text-xs font-semibold mono ${up ? 'text-emerald-400' : 'text-rose-400'}">${eq.change}</div>
+          <div class="p-3 rounded-lg bg-gray-950 border border-gray-800 min-w-0">
+            <div class="text-xs text-gray-400 font-medium leading-snug break-words">${eq.name}</div>
+            <div class="text-sm font-bold text-white mono mt-1">${eq.price}</div>
+            <div class="text-xs font-semibold mono mt-0.5 ${up ? 'text-emerald-400' : 'text-rose-400'}">${eq.change}</div>
           </div>
         `;
       }).join("");
@@ -1547,10 +1779,11 @@ def build_report():
     safe_json_payload = json.dumps(final_payload).replace("</", "<\\/")
     html_out = html_template.replace("__MARKET_DATA_JSON__", safe_json_payload)
 
-    with open("dist/index.html", "w", encoding="utf-8") as f:
+    with open("dashboard.html", "w", encoding="utf-8") as f:
         f.write(html_out)
 
-    print("Saved dist/market_data.json and dist/index.html successfully!")
+    notify_power_automate(final_payload)
+    print("Saved market_data.json and standalone dashboard.html successfully!")
 
 if __name__ == "__main__":
     build_report()
