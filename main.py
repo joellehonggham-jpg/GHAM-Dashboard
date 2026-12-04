@@ -1,5 +1,4 @@
-# @title
-!pip install -q "google-genai>=2.34.0" "pandas==2.2.3" "requests==2.32.4" "python-dateutil<3,>=2.8.2" yfinance feedparser beautifulsoup4 holidays pydantic
+
 import os
 import re
 import time
