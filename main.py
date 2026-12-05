@@ -1,5 +1,6 @@
 import os
 import re
+import math
 import time
 import json
 import datetime
@@ -26,6 +27,15 @@ BROWSER_HEADERS = {
 
 INVESTING_US_GDP_URL = "https://www.investing.com/economic-calendar/united-states-gross-domestic-product-(gdp)-qoq-375"
 
+
+def get_genai_client(api_key: str) -> genai.Client:
+    """Initializes Gemini client pinned to v1beta for thinking_config and google_search support."""
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(api_version="v1beta")
+    )
+
+
 # ==============================================================================
 # 1. PYDANTIC SCHEMAS FOR STRUCTURED JSON OUTPUT
 # ==============================================================================
@@ -35,6 +45,7 @@ class CleanedHeadline(BaseModel):
     link: str = Field(description="URL of the article")
     published: str = Field(description="Timestamp string")
     sentiment: Literal["Bullish", "Bearish", "Neutral"] = Field(description="Market risk sentiment impact")
+
 
 class CalendarEvent(BaseModel):
     day_of_week: Literal["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -46,14 +57,17 @@ class CalendarEvent(BaseModel):
     event: str = Field(description="Event or central bank speaker name")
     actual_cons_prev: str = Field(description="For released events: 'Act: X | Cons: Y | Prev: Z'; for upcoming: 'Cons: Y | Prev: Z'")
 
+
 class WeeklyCalendarOutput(BaseModel):
     calendar_weekly_summary: str = Field(description="2-3 sentence summary covering key prints/speeches already released earlier this week (Mon-Fri) and remaining catalysts through Sunday")
     economic_calendar: List[CalendarEvent] = Field(description="Full chronological Monday-to-Sunday list of deduplicated 2-3 star events and central bank speeches across US, CN, HK, EA/EU, JP, KR, SG, FR, GB, CA, ID")
+
 
 class WatchNextBox(BaseModel):
     date_label: str = Field(description="e.g., 'Fri, Dec 4' or 'Sun, Dec 6'")
     theme: str = Field(description="Short title for that day's catalyst")
     catalysts: List[str] = Field(description="2-3 key releases, speeches, or market events to watch")
+
 
 class MacroDriverItem(BaseModel):
     category: Literal["GDP", "Claims", "Inflation", "Tariffs", "Commodities", "Crypto"]
@@ -61,17 +75,21 @@ class MacroDriverItem(BaseModel):
     last_updated: str = Field(description="Concise last-updated date or print period for this driver, e.g., 'Data Date: 2026-11-25'")
     color: str = Field(description="1-2 sentence macro takeaway as of previous close")
 
+
 class SovereignNoteItem(BaseModel):
     name: str = Field(description="Exact match: 'US 10Y', 'OATs 10Y (FR)', 'Bunds 10Y (DE)', 'Gilts 10Y (UK)', 'JGB 10Y (JP)', or 'CGB 10Y (CN)'")
     note: str = Field(description="Brief 4-8 word driver note for that sovereign bond market")
+
 
 class SovereignQuoteFallback(BaseModel):
     name: Literal["US 10Y", "OATs 10Y (FR)", "Bunds 10Y (DE)", "Gilts 10Y (UK)", "JGB 10Y (JP)", "CGB 10Y (CN)"]
     yield_pct: float = Field(description="Latest 10Y government bond yield in percent, e.g. 4.62")
     day_change_bps: float = Field(description="Daily yield change in basis points, e.g. +2.4 or -1.8")
 
+
 class SovereignFallbackList(BaseModel):
     bonds: List[SovereignQuoteFallback]
+
 
 class DashboardAIAnalysis(BaseModel):
     morning_flash: str = Field(description="Concise 2-3 line summary of what happened yesterday and this morning's key news")
@@ -88,6 +106,7 @@ class DashboardAIAnalysis(BaseModel):
     global_equities_insights: str = Field(description="3-4 sentences covering Asia (HK/HSTECH/CN/JP/KR/SG/TW) and European equity moves and catalysts")
     what_to_watch_next: List[WatchNextBox] = Field(description="Upcoming catalysts grouped into 3-5 date boxes")
     cleaned_headlines: List[CleanedHeadline] = Field(description="Deduplicated, current-date-verified macro headlines with sentiment pills")
+
 
 # ==============================================================================
 # 2. TICKER DEFINITIONS & RSS SOURCES
@@ -181,6 +200,7 @@ RSS_SOURCES = [
     {"source": "Sector & Rates Wire", "url": "https://news.google.com/rss/search?q=%22S%26P+500%22+sectors+rotation+OR+treasury+yields&hl=en-US&gl=US&ceid=US:en"}
 ]
 
+
 # ==============================================================================
 # 3. DATA FETCHING HELPERS
 # ==============================================================================
@@ -197,6 +217,7 @@ def get_current_week_mon_sun():
         "days_list": days,
         "week_label": label
     }
+
 
 def format_quote_dict(last_close: float, prev_close: float, day_low: float = None, decimals: int = 2, include_intraday_low: bool = False):
     pct_change = ((last_close - prev_close) / prev_close) * 100
@@ -222,6 +243,7 @@ def format_quote_dict(last_close: float, prev_close: float, day_low: float = Non
         res["bounce_from_low_pct"] = f"+{pct_from_low:.2f}%"
     return res
 
+
 def get_quote_data(symbol: str, decimals: int = 2, include_intraday_low: bool = False):
     try:
         ticker = yf.Ticker(symbol)
@@ -241,6 +263,7 @@ def get_quote_data(symbol: str, decimals: int = 2, include_intraday_low: bool = 
     except Exception as e:
         print(f"Quote error ({symbol}): {e}")
         return None
+
 
 def fetch_hstech_quote(api_key: str = None):
     """Dedicated HSTECH loader using yfinance variants first, then Hang Seng Indexes / Google Search."""
@@ -268,7 +291,7 @@ def fetch_hstech_quote(api_key: str = None):
 
     if api_key:
         try:
-            client = genai.Client(api_key=api_key)
+            client = get_genai_client(api_key)
             res = client.models.generate_content(
                 model=GEMINI_MODELS[0],
                 contents=(
@@ -292,6 +315,7 @@ def fetch_hstech_quote(api_key: str = None):
 
     return None
 
+
 def fetch_global_equities_all(api_key: str = None):
     out = []
     for name, sym in GLOBAL_EQUITIES.items():
@@ -305,11 +329,13 @@ def fetch_global_equities_all(api_key: str = None):
             print(f"Warning: could not fetch quote for {name} ({sym})")
     return out
 
+
 def fetch_sectors_batch():
     symbols = list(SECTORS.values())
     sectors_out = []
     try:
-        df = yf.download(symbols, period="5d", interval="1d", progress=False)["Close"]
+        raw_dl = yf.download(symbols, period="5d", interval="1d", progress=False)
+        df = raw_dl["Close"] if (raw_dl is not None and not raw_dl.empty and "Close" in raw_dl) else pd.DataFrame()
         for name, sym in SECTORS.items():
             if sym in df.columns:
                 series = df[sym].dropna()
@@ -320,20 +346,28 @@ def fetch_sectors_batch():
                     sectors_out.append({"name": name, "ticker": sym, "pct": round(pct, 2)})
     except Exception as e:
         print(f"Batch sector download fallback: {e}")
+
+    if len(sectors_out) < len(SECTORS):
+        existing = {s["name"] for s in sectors_out}
         for name, sym in SECTORS.items():
-            q = get_quote_data(sym)
-            if q:
-                sectors_out.append({"name": name, "ticker": sym, "pct": q["pct"]})
+            if name not in existing:
+                q = get_quote_data(sym)
+                if q:
+                    sectors_out.append({"name": name, "ticker": sym, "pct": q["pct"]})
+
     sectors_out.sort(key=lambda x: x["pct"], reverse=True)
     return sectors_out
 
+
 def fetch_fred_series_latest(series_id: str, n: int = 2):
+    """Fetches the latest n valid (non-holiday / non-NaN) observations from FRED."""
     url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
     df = pd.read_csv(url)
     df.columns = ["DATE", "VALUE"]
-    df = df[df["VALUE"] != "."].copy()
-    df["VALUE"] = df["VALUE"].astype(float)
+    df["VALUE"] = pd.to_numeric(df["VALUE"], errors="coerce")
+    df = df.dropna(subset=["VALUE"]).reset_index(drop=True)
     return df.tail(n)
+
 
 def parse_release_date_iso(raw_date_str: str):
     cleaned = re.sub(r"\(.*?\)", "", raw_date_str or "").strip()
@@ -344,8 +378,9 @@ def parse_release_date_iso(raw_date_str: str):
             continue
     return cleaned
 
+
 def fetch_investing_us_gdp(api_key: str = None):
-    """Scrapes US GDP QoQ release history from Investing.com so Data Date matches the actual release date (e.g., 2026-11-25)."""
+    """Scrapes US GDP QoQ release history from Investing.com so Data Date matches the actual release date."""
     try:
         resp = requests.get(INVESTING_US_GDP_URL, headers=BROWSER_HEADERS, timeout=12)
         if resp.status_code == 200:
@@ -376,7 +411,7 @@ def fetch_investing_us_gdp(api_key: str = None):
 
     if api_key:
         try:
-            client = genai.Client(api_key=api_key)
+            client = get_genai_client(api_key)
             res = client.models.generate_content(
                 model=GEMINI_MODELS[0],
                 contents=(
@@ -409,6 +444,7 @@ def fetch_investing_us_gdp(api_key: str = None):
 
     return None
 
+
 def compute_fred_monthly_inflation(series_id: str):
     """Computes latest MoM % and valid 12-month YoY % even if a prior-year month was skipped."""
     df = fetch_fred_series_latest(series_id, n=18)
@@ -437,6 +473,7 @@ def compute_fred_monthly_inflation(series_id: str):
         "yoy_pct": round(yoy_pct, 2) if yoy_pct is not None else None,
         "yoy_month": yoy_period
     }
+
 
 def fetch_fred_macro_prints(api_key: str = None):
     prints = {}
@@ -492,6 +529,8 @@ def fetch_fred_macro_prints(api_key: str = None):
     try:
         pce = compute_fred_monthly_inflation("PCEPI")
         core_pce = compute_fred_monthly_inflation("PCEPILFE")
+        pce_yoy = f"{pce['yoy_pct']:.1f}% YoY ({pce['mom_pct']:+.1f}% MoM)" if pce["yoy_pct"] is not None else f"{pce['mom_pct']:+.1f}% MoM"
+        core_pce_yoy = f"{core_pce['yoy_pct']:.1f}% YoY ({core_pce['mom_pct']:+.1f}% MoM)" if core_pce["yoy_pct"] is not None else f"{core_pce['mom_pct']:+.1f}% MoM"
         prints["us_pce"] = {
             "latest_month": pce["latest_month"],
             "latest_date": pce["latest_date"],
@@ -499,7 +538,7 @@ def fetch_fred_macro_prints(api_key: str = None):
             "headline_yoy_pct": pce["yoy_pct"],
             "core_mom_pct": core_pce["mom_pct"],
             "core_yoy_pct": core_pce["yoy_pct"],
-            "label": f"PCE ({pce['latest_month']}): {pce['yoy_pct']:.1f}% YoY ({pce['mom_pct']:+.1f}% MoM) | Core PCE: {core_pce['yoy_pct']:.1f}% YoY ({core_pce['mom_pct']:+.1f}% MoM)"
+            "label": f"PCE ({pce['latest_month']}): {pce_yoy} | Core PCE: {core_pce_yoy}"
         }
     except Exception as e:
         print(f"FRED PCE fetch error: {e}")
@@ -516,15 +555,31 @@ def fetch_fred_macro_prints(api_key: str = None):
 
     return prints
 
+
 def fetch_full_treasury_curve():
+    """Fetches 1M-30Y Treasury yields with holiday-safe 1D and 7-calendar-day WoW bps moves."""
     rows = []
     for tenor, series_id in FRED_TREASURY_SERIES.items():
         try:
-            df = fetch_fred_series_latest(series_id, n=6)
-            if len(df) >= 6:
+            df = fetch_fred_series_latest(series_id, n=10)
+            if len(df) >= 2:
+                df["DATE_DT"] = pd.to_datetime(df["DATE"])
                 tdy = float(df["VALUE"].iloc[-1])
                 ystd = float(df["VALUE"].iloc[-2])
-                wow = float(df["VALUE"].iloc[-6])
+                latest_dt = df["DATE_DT"].iloc[-1]
+
+                target_wow_dt = latest_dt - pd.Timedelta(days=7)
+                wow_candidates = df[df["DATE_DT"] <= target_wow_dt]
+                if not wow_candidates.empty:
+                    wow = float(wow_candidates["VALUE"].iloc[-1])
+                elif len(df) >= 6:
+                    wow = float(df["VALUE"].iloc[-6])
+                else:
+                    wow = float(df["VALUE"].iloc[0])
+
+                if any(math.isnan(v) for v in (tdy, ystd, wow)):
+                    continue
+
                 chg_bps = round((tdy - ystd) * 100, 1)
                 wow_bps = round((tdy - wow) * 100, 1)
                 rows.append({
@@ -538,6 +593,7 @@ def fetch_full_treasury_curve():
         except Exception as e:
             print(f"FRED curve fallback for {tenor}: {e}")
     return rows
+
 
 def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
     """Pulls live 10Y sovereign yields with multi-layer fallback so all 6 benchmarks always populate."""
@@ -587,7 +643,7 @@ def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
         missing = [m for m in targets if m["name"] not in scraped]
         missing_labels = [m["name"] for m in missing]
         try:
-            client = genai.Client(api_key=api_key)
+            client = get_genai_client(api_key)
             search_res = client.models.generate_content(
                 model=GEMINI_MODELS[0],
                 contents=(
@@ -602,21 +658,24 @@ def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
             struct_res = client.models.generate_content(
                 model=GEMINI_MODELS[0],
                 contents=(
-                    "Extract each country's 10Y government bond yield and daily change in basis points into a JSON list "
-                    "under key 'bonds' where each item has 'country' (string), 'yield_pct' (float), and 'day_change_bps' (float):\n"
+                    "Extract each benchmark's 10Y government bond yield and daily change in basis points into the JSON schema:\n"
                     f"{search_res.text}"
                 ),
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
+                    response_schema=SovereignFallbackList,
                     temperature=0.0
                 )
             )
             parsed = json.loads(struct_res.text)
             rows = parsed.get("bonds", []) if isinstance(parsed, dict) else parsed
             for item in rows:
-                c_txt = str(item.get("country", "")).lower()
+                b_name = str(item.get("name", ""))
                 for meta in missing:
-                    if meta["name"] not in scraped and any(k in c_txt for k in meta["keywords"]):
+                    if meta["name"] not in scraped and (
+                        meta["name"].lower() == b_name.lower()
+                        or any(k in b_name.lower() for k in meta["keywords"])
+                    ):
                         yld = float(item["yield_pct"])
                         bps = round(float(item.get("day_change_bps", 0.0)), 1)
                         scraped[meta["name"]] = {
@@ -643,6 +702,7 @@ def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
     ordered_names = ["US 10Y", "OATs 10Y (FR)", "Bunds 10Y (DE)", "Gilts 10Y (UK)", "JGB 10Y (JP)", "CGB 10Y (CN)"]
     return [scraped[n] for n in ordered_names if n in scraped]
 
+
 def get_upcoming_holidays():
     today = datetime.datetime.now(ZoneInfo("Asia/Singapore")).date()
     countries = [
@@ -666,6 +726,7 @@ def get_upcoming_holidays():
                     "label": f"{label}: {cal.get(d)} ({tag})"
                 })
     return found
+
 
 def fetch_raw_rss_and_direct_calendar():
     """Fetches macro RSS headlines AND structured weekly calendar feed (Monday-Sunday)."""
@@ -749,12 +810,13 @@ def fetch_raw_rss_and_direct_calendar():
     print(f"Direct weekly calendar feed loaded {len(ff_events)} Mon–Sun events.")
     return articles, ff_events
 
+
 # ==============================================================================
 # 4. TWO-STEP GROUNDED FULL-WEEK (MONDAY-SUNDAY) CALENDAR ENRICHMENT
 # ==============================================================================
 def build_weekly_mon_sun_calendar(api_key: str, now_sgt: str, week_info: dict, seed_events: list) -> dict:
     """Enriches Mon-Sun calendar with actuals, Asia (CN/HK/SG/KR/ID), and speeches without mixing tools + JSON mode."""
-    client = genai.Client(api_key=api_key)
+    client = get_genai_client(api_key)
     days_str = ", ".join(week_info["days_list"])
 
     search_prompt = f"""
@@ -766,9 +828,9 @@ We already have these baseline events from the weekly calendar feed:
 {json.dumps(seed_events, indent=2)}
 
 Using Google Search across Trading Economics and Investing.com for {week_info['monday_str']} through {week_info['sunday_str']}:
-1. Verify and fill in any missing **Actual** results for events that have already occurred prior to {now_sgt} (Mon–Fri).
+1. Verify and fill in any missing **Actual** results for events that have already occurred prior to {now_sgt} (Mon–Sun).
 2. Add any missing 2-Star / 3-Star economic releases and central bank speeches for **CN, HK, SG, KR, FR, ID, US, EA/EU, JP, GB, CA** across **Monday through Sunday** (including weekend releases such as China CPI/PPI or central bank speeches).
-3. Keep every event that already happened earlier in the week — do NOT drop Monday–Thursday events.
+3. Keep every event that already happened earlier in the week — do NOT drop Monday–Friday events.
 List all events chronologically with Date, Day (Mon-Sun), Time in SGT, Country, Impact (3-Star High / 2-Star Medium / Speech), Status (Released / Upcoming), Event Name, and Actual / Consensus / Previous.
 """
 
@@ -800,7 +862,7 @@ Week: {week_info['week_label']} ({days_str}).
 Current time: {now_sgt}.
 
 RULES:
-- Preserve ALL events from Monday (`Mon`) through Sunday (`Sun`), including all already-released Monday–Friday events!
+- Preserve ALL events from Monday (`Mon`) through Sunday (`Sun`), including all already-released Monday–Sunday events!
 - Deduplicate identical releases.
 - Allowed country codes ONLY: `US`, `CN`, `HK`, `EA/EU`, `JP`, `KR`, `SG`, `FR`, `GB`, `CA`, `ID`.
 - Allowed impact values ONLY: `3-Star High`, `2-Star Medium`, `Speech`.
@@ -838,17 +900,21 @@ GROUNDED SEARCH ENRICHMENT NOTES:
                 else:
                     print(f"Calendar structuring error ({model_name}): {e}")
                     break
+            except Exception as e:
+                print(f"Calendar structuring note ({model_name}): {e}")
+                time.sleep(2)
 
     return {
         "calendar_weekly_summary": f"Full Monday–Sunday schedule for {week_info['week_label']} ({len(seed_events)} tracked releases and speeches).",
         "economic_calendar": seed_events
     }
 
+
 # ==============================================================================
 # 5. MAIN CROSS-ASSET DESK SYNTHESIS
 # ==============================================================================
 def run_gemini_synthesis(raw_snapshot: dict, api_key: str) -> dict:
-    client = genai.Client(api_key=api_key)
+    client = get_genai_client(api_key)
     today_str = raw_snapshot["last_updated"]
 
     prompt = f"""
@@ -892,37 +958,22 @@ RAW MARKET SNAPSHOT:
                     time.sleep(wait_sec)
                 else:
                     raise
+            except Exception as e:
+                last_error = e
+                wait_sec = 2 ** (attempt + 1)
+                print(f"{model_name} transient error: {e}. Retrying in {wait_sec}s...")
+                time.sleep(wait_sec)
 
     raise RuntimeError(f"All models failed after retries. Last error: {last_error}")
 
-# ==============================================================================
-# 6. OPTIONAL OUTLOOK / POWER AUTOMATE WEBHOOK NOTIFICATION
-# ==============================================================================
-def notify_power_automate(payload: dict):
-    webhook_url = os.environ.get("POWER_AUTOMATE_WEBHOOK_URL", "").strip()
-    if not webhook_url:
-        return
-    try:
-        ai = payload.get("ai", {})
-        body = {
-            "last_updated": payload.get("last_updated", ""),
-            "regime": ai.get("regime", "Mixed"),
-            "morning_flash": ai.get("morning_flash", ""),
-            "executive_brief_bullets": ai.get("executive_brief_bullets", []),
-            "dashboard_url": os.environ.get("DASHBOARD_URL", "")
-        }
-        resp = requests.post(webhook_url, json=body, timeout=15)
-        print(f"Power Automate webhook status: {resp.status_code}")
-    except Exception as e:
-        print(f"Power Automate webhook note: {e}")
 
 # ==============================================================================
-# 7. BUILD REPORT & STANDALONE STATIC HTML
+# 6. BUILD REPORT & GITHUB PAGES STATIC SITE (public/index.html)
 # ==============================================================================
 def build_report():
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
-        raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
+        raise RuntimeError("Missing GEMINI_API_KEY environment variable. Add it in GitHub Repo Settings -> Secrets and variables -> Actions.")
 
     now_sgt = datetime.datetime.now(ZoneInfo("Asia/Singapore")).strftime("%Y-%m-%d %H:%M SGT")
     week_info = get_current_week_mon_sun()
@@ -999,7 +1050,8 @@ def build_report():
         "ai": ai_data
     }
 
-    with open("market_data.json", "w", encoding="utf-8") as f:
+    os.makedirs("public", exist_ok=True)
+    with open("public/market_data.json", "w", encoding="utf-8") as f:
         json.dump(final_payload, f, indent=2)
 
     html_template = r"""<!DOCTYPE html>
@@ -1605,15 +1657,19 @@ def build_report():
       document.getElementById("curveTakeaway").textContent = ai.yield_curve_takeaway || "";
 
       document.getElementById("treasuryTableBody").innerHTML = curveRows.map(r => {
-        const bpsClass = r.chg_bps > 0 ? 'text-rose-400' : r.chg_bps < 0 ? 'text-emerald-400' : 'text-gray-400';
-        const wowClass = r.wow_bps > 0 ? 'text-rose-400' : r.wow_bps < 0 ? 'text-emerald-400' : 'text-gray-400';
+        const hasChg = Number.isFinite(r.chg_bps);
+        const hasWow = Number.isFinite(r.wow_bps);
+        const bpsClass = !hasChg ? 'text-gray-400' : r.chg_bps > 0 ? 'text-rose-400' : r.chg_bps < 0 ? 'text-emerald-400' : 'text-gray-400';
+        const wowClass = !hasWow ? 'text-gray-400' : r.wow_bps > 0 ? 'text-rose-400' : r.wow_bps < 0 ? 'text-emerald-400' : 'text-gray-400';
+        const chgText = hasChg ? `${r.chg_bps > 0 ? '+' : ''}${r.chg_bps.toFixed(1)}` : '—';
+        const wowText = hasWow ? `${r.wow_bps > 0 ? '+' : ''}${r.wow_bps.toFixed(1)}` : '—';
         return `
           <tr>
             <td class="py-1.5 font-semibold text-gray-200">${r.tenor}</td>
-            <td class="py-1.5 text-right text-gray-400">${r.ystd.toFixed(2)}%</td>
-            <td class="py-1.5 text-right text-white font-semibold">${r.tdy.toFixed(2)}%</td>
-            <td class="py-1.5 text-right ${bpsClass}">${r.chg_bps > 0 ? '+' : ''}${r.chg_bps.toFixed(1)}</td>
-            <td class="py-1.5 text-right ${wowClass}">${r.wow_bps > 0 ? '+' : ''}${r.wow_bps.toFixed(1)}</td>
+            <td class="py-1.5 text-right text-gray-400">${Number.isFinite(r.ystd) ? r.ystd.toFixed(2) + '%' : '—'}</td>
+            <td class="py-1.5 text-right text-white font-semibold">${Number.isFinite(r.tdy) ? r.tdy.toFixed(2) + '%' : '—'}</td>
+            <td class="py-1.5 text-right ${bpsClass}">${chgText}</td>
+            <td class="py-1.5 text-right ${wowClass}">${wowText}</td>
           </tr>
         `;
       }).join("");
@@ -1779,11 +1835,11 @@ def build_report():
     safe_json_payload = json.dumps(final_payload).replace("</", "<\\/")
     html_out = html_template.replace("__MARKET_DATA_JSON__", safe_json_payload)
 
-    with open("dashboard.html", "w", encoding="utf-8") as f:
+    with open("public/index.html", "w", encoding="utf-8") as f:
         f.write(html_out)
 
-    notify_power_automate(final_payload)
-    print("Saved market_data.json and standalone dashboard.html successfully!")
+    print("Saved public/market_data.json and public/index.html successfully!")
+
 
 if __name__ == "__main__":
     build_report()
