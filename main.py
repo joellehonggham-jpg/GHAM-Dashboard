@@ -1182,7 +1182,7 @@ def build_report():
       <div class="card p-5 lg:col-span-5 flex flex-col justify-between">
         <div>
           <div class="flex items-center justify-between mb-1">
-            <h3 class="text-base font-semibold text-white">S&P 500 Sectors (Slider View)</h3>
+            <h3 class="text-base font-semibold text-white">S&P 500 Sectors</h3>
             <span class="text-[10px] text-gray-400 mono">-3.0% ◄ 0% ► +3.0%</span>
           </div>
           <p class="text-xs text-gray-400 mb-4">11 GICS Sectors daily % return (SPDR Sector ETFs)</p>
@@ -1241,7 +1241,7 @@ def build_report():
         <div>
           <div class="flex items-center justify-between mb-2.5">
             <div>
-              <h4 class="text-xs font-bold uppercase tracking-wider text-gray-300">Global 10Y Sovereigns (Live)</h4>
+              <h4 class="text-xs font-bold uppercase tracking-wider text-gray-300">Global 10Y Sovereigns</h4>
               <p class="text-[11px] text-gray-500">Source: Trading Economics 10Y Government Bond Yields</p>
             </div>
             <span class="text-[10px] px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-semibold">LIVE</span>
