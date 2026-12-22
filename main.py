@@ -1,12 +1,17 @@
+# GHAM Daily Market Brief Generator (GitHub Actions Compatible)
+
 import os
 import re
 import math
 import time
 import json
 import datetime
+from io import StringIO
 from zoneinfo import ZoneInfo
 from typing import List, Literal
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import pandas as pd
 import feedparser
 import yfinance as yf
@@ -16,7 +21,7 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types, errors
 
-GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash"]
+GEMINI_MODELS = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -27,14 +32,12 @@ BROWSER_HEADERS = {
 
 INVESTING_US_GDP_URL = "https://www.investing.com/economic-calendar/united-states-gross-domestic-product-(gdp)-qoq-375"
 
-
 def get_genai_client(api_key: str) -> genai.Client:
     """Initializes Gemini client pinned to v1beta for thinking_config and google_search support."""
     return genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(api_version="v1beta")
     )
-
 
 # ==============================================================================
 # 1. PYDANTIC SCHEMAS FOR STRUCTURED JSON OUTPUT
@@ -46,7 +49,6 @@ class CleanedHeadline(BaseModel):
     published: str = Field(description="Timestamp string")
     sentiment: Literal["Bullish", "Bearish", "Neutral"] = Field(description="Market risk sentiment impact")
 
-
 class CalendarEvent(BaseModel):
     day_of_week: Literal["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     date: str = Field(description="YYYY-MM-DD")
@@ -57,17 +59,14 @@ class CalendarEvent(BaseModel):
     event: str = Field(description="Event or central bank speaker name")
     actual_cons_prev: str = Field(description="For released events: 'Act: X | Cons: Y | Prev: Z'; for upcoming: 'Cons: Y | Prev: Z'")
 
-
 class WeeklyCalendarOutput(BaseModel):
     calendar_weekly_summary: str = Field(description="2-3 sentence summary covering key prints/speeches already released earlier this week (Mon-Fri) and remaining catalysts through Sunday")
     economic_calendar: List[CalendarEvent] = Field(description="Full chronological Monday-to-Sunday list of deduplicated 2-3 star events and central bank speeches across US, CN, HK, EA/EU, JP, KR, SG, FR, GB, CA, ID")
-
 
 class WatchNextBox(BaseModel):
     date_label: str = Field(description="e.g., 'Fri, Dec 4' or 'Sun, Dec 6'")
     theme: str = Field(description="Short title for that day's catalyst")
     catalysts: List[str] = Field(description="2-3 key releases, speeches, or market events to watch")
-
 
 class MacroDriverItem(BaseModel):
     category: Literal["GDP", "Claims", "Inflation", "Tariffs", "Commodities", "Crypto"]
@@ -75,21 +74,17 @@ class MacroDriverItem(BaseModel):
     last_updated: str = Field(description="Concise last-updated date or print period for this driver, e.g., 'Data Date: 2026-11-25'")
     color: str = Field(description="1-2 sentence macro takeaway as of previous close")
 
-
 class SovereignNoteItem(BaseModel):
     name: str = Field(description="Exact match: 'US 10Y', 'OATs 10Y (FR)', 'Bunds 10Y (DE)', 'Gilts 10Y (UK)', 'JGB 10Y (JP)', or 'CGB 10Y (CN)'")
     note: str = Field(description="Brief 4-8 word driver note for that sovereign bond market")
-
 
 class SovereignQuoteFallback(BaseModel):
     name: Literal["US 10Y", "OATs 10Y (FR)", "Bunds 10Y (DE)", "Gilts 10Y (UK)", "JGB 10Y (JP)", "CGB 10Y (CN)"]
     yield_pct: float = Field(description="Latest 10Y government bond yield in percent, e.g. 4.62")
     day_change_bps: float = Field(description="Daily yield change in basis points, e.g. +2.4 or -1.8")
 
-
 class SovereignFallbackList(BaseModel):
     bonds: List[SovereignQuoteFallback]
-
 
 class DashboardAIAnalysis(BaseModel):
     morning_flash: str = Field(description="Concise 2-3 line summary of what happened yesterday and this morning's key news")
@@ -107,29 +102,28 @@ class DashboardAIAnalysis(BaseModel):
     what_to_watch_next: List[WatchNextBox] = Field(description="Upcoming catalysts grouped into 3-5 date boxes")
     cleaned_headlines: List[CleanedHeadline] = Field(description="Deduplicated, current-date-verified macro headlines with sentiment pills")
 
-
 # ==============================================================================
 # 2. TICKER DEFINITIONS & RSS SOURCES
 # ==============================================================================
 US_EQUITIES = {
-    "S&P 500": "^GSPC",
-    "Nasdaq Composite": "^IXIC",
-    "Dow Jones": "^DJI",
-    "Russell 2000": "^RUT"
+    "S&P 500": {"symbol": "^GSPC", "code": "US"},
+    "Nasdaq Composite": {"symbol": "^IXIC", "code": "US"},
+    "Dow Jones": {"symbol": "^DJI", "code": "US"},
+    "Russell 2000": {"symbol": "^RUT", "code": "US"}
 }
 
 GLOBAL_EQUITIES = {
-    "Hang Seng (HK)": "^HSI",
-    "Hang Seng TECH": "^HSTECH",
-    "CSI 300 (CN)": "000300.SS",
-    "Nikkei 225 (JP)": "^N225",
-    "KOSPI (KR)": "^KS11",
-    "Straits Times (SG)": "^STI",
-    "TWSE (TW)": "^TWII",
-    "STOXX 600 (EU)": "^STOXX",
-    "FTSE 100 (UK)": "^FTSE",
-    "DAX (DE)": "^GDAXI",
-    "CAC 40 (FR)": "^FCHI"
+    "Hang Seng (HK)": {"symbol": "^HSI", "code": "HK"},
+    "Hang Seng TECH": {"symbol": "^HSTECH", "code": "HK"},
+    "CSI 300 (CN)": {"symbol": "000300.SS", "code": "CN"},
+    "Nikkei 225 (JP)": {"symbol": "^N225", "code": "JP"},
+    "KOSPI (KR)": {"symbol": "^KS11", "code": "KR"},
+    "Straits Times (SG)": {"symbol": "^STI", "code": "SG"},
+    "TWSE (TW)": {"symbol": "^TWII", "code": "TW"},
+    "STOXX 600 (EU)": {"symbol": "^STOXX", "code": "EA/EU"},
+    "FTSE 100 (UK)": {"symbol": "^FTSE", "code": "GB"},
+    "DAX (DE)": {"symbol": "^GDAXI", "code": "DE"},
+    "CAC 40 (FR)": {"symbol": "^FCHI", "code": "FR"}
 }
 
 FX_PAIRS = {
@@ -200,7 +194,6 @@ RSS_SOURCES = [
     {"source": "Sector & Rates Wire", "url": "https://news.google.com/rss/search?q=%22S%26P+500%22+sectors+rotation+OR+treasury+yields&hl=en-US&gl=US&ceid=US:en"}
 ]
 
-
 # ==============================================================================
 # 3. DATA FETCHING HELPERS
 # ==============================================================================
@@ -217,7 +210,6 @@ def get_current_week_mon_sun():
         "days_list": days,
         "week_label": label
     }
-
 
 def format_quote_dict(last_close: float, prev_close: float, day_low: float = None, decimals: int = 2, include_intraday_low: bool = False):
     pct_change = ((last_close - prev_close) / prev_close) * 100
@@ -243,7 +235,6 @@ def format_quote_dict(last_close: float, prev_close: float, day_low: float = Non
         res["bounce_from_low_pct"] = f"+{pct_from_low:.2f}%"
     return res
 
-
 def get_quote_data(symbol: str, decimals: int = 2, include_intraday_low: bool = False):
     try:
         ticker = yf.Ticker(symbol)
@@ -263,7 +254,6 @@ def get_quote_data(symbol: str, decimals: int = 2, include_intraday_low: bool = 
     except Exception as e:
         print(f"Quote error ({symbol}): {e}")
         return None
-
 
 def fetch_hstech_quote(api_key: str = None):
     """Dedicated HSTECH loader using yfinance variants first, then Hang Seng Indexes / Google Search."""
@@ -315,26 +305,26 @@ def fetch_hstech_quote(api_key: str = None):
 
     return None
 
-
 def fetch_global_equities_all(api_key: str = None):
     out = []
-    for name, sym in GLOBAL_EQUITIES.items():
+    for name, meta in GLOBAL_EQUITIES.items():
+        sym = meta["symbol"]
+        code = meta["code"]
         if sym == "^HSTECH":
             q = get_quote_data(sym, decimals=2) or fetch_hstech_quote(api_key=api_key)
         else:
             q = get_quote_data(sym, decimals=2)
         if q:
-            out.append({"name": name, **q})
+            out.append({"name": name, "code": code, **q})
         else:
             print(f"Warning: could not fetch quote for {name} ({sym})")
     return out
-
 
 def fetch_sectors_batch():
     symbols = list(SECTORS.values())
     sectors_out = []
     try:
-        raw_dl = yf.download(symbols, period="5d", interval="1d", progress=False)
+        raw_dl = yf.download(symbols, period="5d", interval="1d", progress=False, auto_adjust=False)
         df = raw_dl["Close"] if (raw_dl is not None and not raw_dl.empty and "Close" in raw_dl) else pd.DataFrame()
         for name, sym in SECTORS.items():
             if sym in df.columns:
@@ -358,16 +348,105 @@ def fetch_sectors_batch():
     sectors_out.sort(key=lambda x: x["pct"], reverse=True)
     return sectors_out
 
+_FRED_SESSION = None
+
+def _get_fred_session() -> requests.Session:
+    """Reusable HTTP session with automatic retry/backoff for FRED API and CSV fallback."""
+    global _FRED_SESSION
+    if _FRED_SESSION is None:
+        session = requests.Session()
+        retry = Retry(
+            total=3,
+            backoff_factor=1.5,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["GET"],
+            respect_retry_after_header=True,
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        session.headers.update({
+            "User-Agent": BROWSER_HEADERS["User-Agent"],
+            "Accept": "application/json,text/csv,text/plain,*/*",
+        })
+        _FRED_SESSION = session
+    return _FRED_SESSION
+
+def _get_fred_api_key() -> str:
+    return os.environ.get("FRED_API_KEY", "").strip()
+
+def _get_fred_cosd(series_id: str, n: int) -> str:
+    """Scopes CSV fallback window so payload stays small while guaranteeing at least n valid observations."""
+    if series_id == "A191RL1Q225SBEA":  # Quarterly GDP
+        days_back = max(400, n * 120)
+    elif series_id in ("CPIAUCSL", "CPILFESL", "PCEPI", "PCEPILFE"):  # Monthly inflation
+        days_back = max(650, n * 45)
+    elif series_id == "ICSA":  # Weekly claims
+        days_back = max(90, n * 14)
+    else:  # Daily Treasury yields (DGS*)
+        days_back = max(45, n * 4)
+    return (datetime.date.today() - datetime.timedelta(days=days_back)).isoformat()
+
+def _clean_fred_df(df: pd.DataFrame, series_id: str, n: int) -> pd.DataFrame:
+    if df is None or df.empty:
+        raise ValueError(f"{series_id}: empty DataFrame")
+    cols_lower = {c.lower(): c for c in df.columns}
+    date_col = cols_lower.get("observation_date") or cols_lower.get("date") or df.columns[0]
+    val_col = cols_lower.get("value") or (df.columns[1] if len(df.columns) > 1 else df.columns[0])
+
+    out = pd.DataFrame({
+        "DATE": pd.to_datetime(df[date_col], errors="coerce").dt.strftime("%Y-%m-%d"),
+        "VALUE": pd.to_numeric(df[val_col], errors="coerce"),
+    }).dropna(subset=["DATE", "VALUE"])
+    out = out.sort_values("DATE").drop_duplicates(subset=["DATE"], keep="last").reset_index(drop=True)
+    if out.empty:
+        raise ValueError(f"{series_id}: no valid numeric observations after cleaning")
+    return out.tail(n).reset_index(drop=True)
 
 def fetch_fred_series_latest(series_id: str, n: int = 2):
-    """Fetches the latest n valid (non-holiday / non-NaN) observations from FRED."""
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
-    df = pd.read_csv(url)
-    df.columns = ["DATE", "VALUE"]
-    df["VALUE"] = pd.to_numeric(df["VALUE"], errors="coerce")
-    df = df.dropna(subset=["VALUE"]).reset_index(drop=True)
-    return df.tail(n)
+    """Fetches the latest n valid (non-holiday / non-NaN) observations from FRED.
+    Tier 1: Official FRED JSON API using FRED_API_KEY (requests + timeout + retry backoff).
+    Tier 2: Scoped fredgraph.csv fallback (cosd=) if key is missing or API call fails.
+    """
+    session = _get_fred_session()
+    api_key = _get_fred_api_key()
 
+    if api_key:
+        try:
+            resp = session.get(
+                "https://api.stlouisfed.org/fred/series/observations",
+                params={
+                    "series_id": series_id,
+                    "api_key": api_key,
+                    "file_type": "json",
+                    "sort_order": "desc",
+                    "limit": max(n * 2, 20),
+                },
+                timeout=(10, 25),
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if "observations" not in payload:
+                raise ValueError(f"FRED API JSON missing 'observations': {str(payload)[:200]}")
+            df_raw = pd.DataFrame(payload["observations"])[["date", "value"]]
+            return _clean_fred_df(df_raw, series_id, n)
+        except Exception as e:
+            print(f"[FRED T1 FAIL] {series_id} (API): {type(e).__name__}: {e} — falling back to CSV")
+    else:
+        print(f"[FRED T1 SKIP] {series_id}: FRED_API_KEY not set — falling back to CSV")
+
+    cosd = _get_fred_cosd(series_id, n)
+    resp = session.get(
+        "https://fred.stlouisfed.org/graph/fredgraph.csv",
+        params={"id": series_id, "cosd": cosd},
+        timeout=(10, 30),
+    )
+    resp.raise_for_status()
+    head = resp.text[:200].lstrip().lower()
+    if head.startswith("<!doctype") or head.startswith("<html"):
+        raise ValueError(f"{series_id}: FRED CSV returned HTML error page")
+    df_raw = pd.read_csv(StringIO(resp.text), na_values=[".", ""])
+    return _clean_fred_df(df_raw, series_id, n)
 
 def parse_release_date_iso(raw_date_str: str):
     cleaned = re.sub(r"\(.*?\)", "", raw_date_str or "").strip()
@@ -377,7 +456,6 @@ def parse_release_date_iso(raw_date_str: str):
         except ValueError:
             continue
     return cleaned
-
 
 def fetch_investing_us_gdp(api_key: str = None):
     """Scrapes US GDP QoQ release history from Investing.com so Data Date matches the actual release date."""
@@ -444,7 +522,6 @@ def fetch_investing_us_gdp(api_key: str = None):
 
     return None
 
-
 def compute_fred_monthly_inflation(series_id: str):
     """Computes latest MoM % and valid 12-month YoY % even if a prior-year month was skipped."""
     df = fetch_fred_series_latest(series_id, n=18)
@@ -473,7 +550,6 @@ def compute_fred_monthly_inflation(series_id: str):
         "yoy_pct": round(yoy_pct, 2) if yoy_pct is not None else None,
         "yoy_month": yoy_period
     }
-
 
 def fetch_fred_macro_prints(api_key: str = None):
     prints = {}
@@ -555,10 +631,10 @@ def fetch_fred_macro_prints(api_key: str = None):
 
     return prints
 
-
 def fetch_full_treasury_curve():
     """Fetches 1M-30Y Treasury yields with holiday-safe 1D and 7-calendar-day WoW bps moves."""
     rows = []
+    pulled_at = datetime.datetime.now(ZoneInfo("Asia/Singapore")).strftime("%Y-%m-%d %H:%M SGT")
     for tenor, series_id in FRED_TREASURY_SERIES.items():
         try:
             df = fetch_fred_series_latest(series_id, n=10)
@@ -588,12 +664,13 @@ def fetch_full_treasury_curve():
                     "tdy": round(tdy, 2),
                     "wow_rate": round(wow, 2),
                     "chg_bps": chg_bps,
-                    "wow_bps": wow_bps
+                    "wow_bps": wow_bps,
+                    "data_date": latest_dt.strftime("%Y-%m-%d"),
+                    "pulled_at": pulled_at
                 })
         except Exception as e:
             print(f"FRED curve fallback for {tenor}: {e}")
     return rows
-
 
 def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
     """Pulls live 10Y sovereign yields with multi-layer fallback so all 6 benchmarks always populate."""
@@ -702,34 +779,333 @@ def fetch_global_sovereign_10y(api_key: str = None, us_10y_row: dict = None):
     ordered_names = ["US 10Y", "OATs 10Y (FR)", "Bunds 10Y (DE)", "Gilts 10Y (UK)", "JGB 10Y (JP)", "CGB 10Y (CN)"]
     return [scraped[n] for n in ordered_names if n in scraped]
 
+def _build_exchange_calendar(code: str, years: list):
+    """Returns exchange-specific trading holiday dict {date: name} combining statutory and exchange rules."""
+    if code == "US":
+        for loader in (
+            lambda: holidays.NYSE(years=years),
+            lambda: holidays.financial_holidays("NYSE", years=years),
+        ):
+            try:
+                return dict(loader())
+            except Exception:
+                pass
+        cal = dict(holidays.US(years=years))
+        return {d: n for d, n in cal.items() if "Columbus" not in n and "Veterans" not in n}
 
-def get_upcoming_holidays():
+    base_map = {
+        "HK": holidays.HK(years=years),
+        "CN": holidays.CN(years=years),
+        "SG": holidays.SG(years=years),
+        "GB": holidays.GB(years=years),
+        "JP": holidays.JP(years=years),
+        "DE": holidays.DE(years=years),
+        "FR": holidays.FR(years=years),
+    }
+    cal = dict(base_map.get(code, {}))
+    for y in years:
+        if code == "JP":
+            for m, day in [(12, 31), (1, 2), (1, 3)]:
+                dt = datetime.date(y, m, day)
+                if dt.weekday() < 5 and dt not in cal:
+                    cal[dt] = "TSE Market Holiday"
+        elif code == "DE":
+            for m, day in [(12, 24), (12, 31)]:
+                dt = datetime.date(y, m, day)
+                if dt.weekday() < 5 and dt not in cal:
+                    cal[dt] = "XETR Exchange Holiday"
+    return cal
+
+def get_upcoming_holidays_and_trading_map():
+    """Reflects BOTH exchange trading holidays and public holidays (next 7D), plus a 21-day timer closure map."""
     today = datetime.datetime.now(ZoneInfo("Asia/Singapore")).date()
+    years = sorted({today.year, (today + datetime.timedelta(days=25)).year})
+
     countries = [
-        ("US", "US", holidays.US()),
-        ("HK", "HK", holidays.HK()),
-        ("CN", "CN", holidays.CN()),
-        ("SG", "SG", holidays.SG()),
-        ("GB", "UK", holidays.GB()),
-        ("JP", "JP", holidays.JP()),
-        ("DE", "DE", holidays.DE()),
-        ("FR", "FR", holidays.FR())
+        ("US", "US", holidays.US(years=years), _build_exchange_calendar("US", years)),
+        ("HK", "HK", holidays.HK(years=years), _build_exchange_calendar("HK", years)),
+        ("CN", "CN", holidays.CN(years=years), _build_exchange_calendar("CN", years)),
+        ("SG", "SG", holidays.SG(years=years), _build_exchange_calendar("SG", years)),
+        ("GB", "UK", holidays.GB(years=years), _build_exchange_calendar("GB", years)),
+        ("JP", "JP", holidays.JP(years=years), _build_exchange_calendar("JP", years)),
+        ("DE", "DE", holidays.DE(years=years), _build_exchange_calendar("DE", years)),
+        ("FR", "FR", holidays.FR(years=years), _build_exchange_calendar("FR", years))
     ]
+
     found = []
     for offset in range(0, 7):
         d = today + datetime.timedelta(days=offset)
-        for code, label, cal in countries:
-            if d in cal:
-                tag = "TODAY" if offset == 0 else d.strftime("%a %d %b")
+        tag = "TODAY" if offset == 0 else d.strftime("%a %d %b")
+        for code, label, pub_cal, trd_cal in countries:
+            in_pub = d in pub_cal
+            in_trd = d in trd_cal
+            if in_pub and in_trd:
+                h_name = trd_cal.get(d) or pub_cal.get(d)
                 found.append({
                     "code": code,
-                    "label": f"{label}: {cal.get(d)} ({tag})"
+                    "kind": "Trading & Public",
+                    "label": f"{label}: {h_name} [Trading & Public] ({tag})"
                 })
-    return found
+            elif in_trd:
+                h_name = trd_cal.get(d)
+                found.append({
+                    "code": code,
+                    "kind": "Trading",
+                    "label": f"{label}: {h_name} [Trading Holiday] ({tag})"
+                })
+            elif in_pub:
+                h_name = pub_cal.get(d)
+                found.append({
+                    "code": code,
+                    "kind": "Public",
+                    "label": f"{label}: {h_name} [Public Holiday] ({tag})"
+                })
 
+    us_trd = _build_exchange_calendar("US", years)
+    gb_trd = _build_exchange_calendar("GB", years)
+    hk_trd = _build_exchange_calendar("HK", years)
+    cn_trd = _build_exchange_calendar("CN", years)
+    sg_trd = _build_exchange_calendar("SG", years)
+
+    us_dates, ldn_dates, asia_dates = [], [], []
+    for offset in range(-1, 22):
+        d = today + datetime.timedelta(days=offset)
+        iso = d.strftime("%Y-%m-%d")
+        if d in us_trd:
+            us_dates.append(iso)
+        if d in gb_trd:
+            ldn_dates.append(iso)
+        if (d in hk_trd) and (d in cn_trd) and (d in sg_trd):
+            asia_dates.append(iso)
+
+    return found, {"US": us_dates, "LDN": ldn_dates, "ASIA": asia_dates}
+
+TE_COUNTRY_MAP = {
+    "united states": "US", "us": "US", "usa": "US",
+    "china": "CN", "cn": "CN",
+    "hong kong": "HK", "hk": "HK",
+    "euro area": "EA/EU", "euro zone": "EA/EU", "eurozone": "EA/EU", "european union": "EA/EU", "ea": "EA/EU", "eu": "EA/EU",
+    "japan": "JP", "jp": "JP",
+    "south korea": "KR", "korea": "KR", "kr": "KR",
+    "singapore": "SG", "sg": "SG",
+    "france": "FR", "fr": "FR",
+    "united kingdom": "GB", "uk": "GB", "gb": "GB",
+    "canada": "CA", "ca": "CA",
+}
+
+def _cell_text_by_selectors(tr, selectors):
+    for sel in selectors:
+        el = tr.select_one(sel)
+        if el:
+            txt = el.get_text(" ", strip=True).replace("\xa0", "").strip()
+            if txt:
+                return txt
+    return ""
+
+def _parse_metric_fields(metrics_str: str):
+    act = cons = prev = ""
+    for part in (metrics_str or "").split("|"):
+        p = part.strip()
+        if p.startswith("Act:"):
+            act = p[4:].strip()
+        elif p.startswith("Cons:"):
+            cons = p[5:].strip()
+        elif p.startswith("Prev:"):
+            prev = p[5:].strip()
+    return act, cons, prev
+
+def _is_placeholder_actual(val: str) -> bool:
+    v = (val or "").strip().lower()
+    return v in ("", "—", "-", "tbd", "pending_lookup", "awaiting print", "awaiting sync", "n/a")
+
+def _norm_event_tokens(title: str):
+    stop = {
+        "the", "of", "a", "an", "and", "in", "on", "for",
+        "us", "u", "s", "china", "hk", "uk", "eu", "ea", "japan", "korea", "singapore", "france", "canada",
+        "prelim", "preliminary", "flash", "final", "sa", "nsa"
+    }
+    cleaned = re.sub(r"\bm\s*/\s*m\b", "mom", (title or "").lower())
+    cleaned = re.sub(r"\by\s*/\s*y\b", "yoy", cleaned)
+    cleaned = re.sub(r"\bq\s*/\s*q\b", "qoq", cleaned)
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned)
+    tokens = [t for t in cleaned.split() if t not in stop]
+    return " ".join(tokens), set(tokens)
+
+def _time_sgt_to_mins(time_sgt: str):
+    m = re.search(r"(\d{1,2}):(\d{2})", time_sgt or "")
+    return (int(m.group(1)) * 60 + int(m.group(2))) if m else None
+
+def scrape_trading_economics_calendar(week_info: dict, now_dt_sgt: datetime.datetime) -> list:
+    """Directly scrapes released Actuals, Consensus, and Previous figures from Trading Economics calendar."""
+    te_events = []
+    mon_date = datetime.date.fromisoformat(week_info["monday_str"])
+    sun_date = datetime.date.fromisoformat(week_info["sunday_str"])
+
+    headers = {**BROWSER_HEADERS, "Referer": "https://tradingeconomics.com/"}
+    try:
+        session = requests.Session()
+        session.headers.update(headers)
+        resp = session.get(
+            "https://tradingeconomics.com/calendar",
+            cookies={"cal-timezone-offset": "0"},
+            timeout=15
+        )
+        if resp.status_code != 200:
+            print(f"Trading Economics calendar scrape returned HTTP {resp.status_code} (falling back to FF + Gemini Search).")
+            return []
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        table = soup.select_one("table#calendar") or soup
+        current_date = None
+
+        for tr in table.find_all("tr"):
+            if tr.find_all("th") and not tr.get("data-event"):
+                hdr_txt = tr.get_text(" ", strip=True).replace(",", " ")
+                m_hdr = re.search(r"([A-Za-z]{3,9})\s+(\d{1,2})\s+(\d{4})", hdr_txt)
+                if m_hdr:
+                    for fmt in ("%B %d %Y", "%b %d %Y"):
+                        try:
+                            current_date = datetime.datetime.strptime(
+                                f"{m_hdr.group(1)} {m_hdr.group(2)} {m_hdr.group(3)}", fmt
+                            ).date()
+                            break
+                        except ValueError:
+                            continue
+                continue
+
+            if not current_date:
+                continue
+
+            country_raw = (tr.get("data-country") or "").strip().lower()
+            iso_el = tr.select_one("td.calendar-iso")
+            iso_raw = iso_el.get_text(" ", strip=True).lower() if iso_el else ""
+            country_code = TE_COUNTRY_MAP.get(country_raw) or TE_COUNTRY_MAP.get(iso_raw)
+            if not country_code:
+                continue
+
+            ev_el = tr.select_one("a.calendar-event")
+            title = (ev_el.get_text(" ", strip=True) if ev_el else (tr.get("data-event") or "")).strip()
+            if not title:
+                continue
+
+            is_speech = any(k in title.lower() for k in ["speaks", "speech", "press conference", "testifies", "statement", "remarks", "minutes"])
+            imp_attr = str(tr.get("data-importance") or "")
+            if imp_attr == "3" or tr.select_one("[class*='calendar-date-3']"):
+                imp_level = 3
+            elif imp_attr == "2" or tr.select_one("[class*='calendar-date-2']"):
+                imp_level = 2
+            else:
+                imp_level = 1
+
+            if imp_level < 2 and not is_speech:
+                continue
+
+            date_el = tr.select_one("td[class*='calendar-date']") or tr.find("td")
+            time_txt = (date_el.get_text(" ", strip=True) if date_el else "").strip()
+            dt_parsed = None
+            m_ampm = re.search(r"(\d{1,2}):(\d{2})\s*(AM|PM)", time_txt, re.I)
+            m_24 = re.search(r"\b(\d{1,2}):(\d{2})\b", time_txt)
+            if m_ampm:
+                t_obj = datetime.datetime.strptime(f"{m_ampm.group(1)}:{m_ampm.group(2)} {m_ampm.group(3).upper()}", "%I:%M %p").time()
+                dt_parsed = datetime.datetime.combine(current_date, t_obj, tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Asia/Singapore"))
+            elif m_24:
+                t_obj = datetime.datetime.strptime(f"{int(m_24.group(1)):02d}:{m_24.group(2)}", "%H:%M").time()
+                dt_parsed = datetime.datetime.combine(current_date, t_obj, tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Asia/Singapore"))
+
+            ev_date = dt_parsed.date() if dt_parsed else current_date
+            if not (mon_date <= ev_date <= sun_date):
+                continue
+
+            actual = _cell_text_by_selectors(tr, ["#actual", "td.calendar-actual", "[id*='actual']"])
+            cons = _cell_text_by_selectors(tr, ["#consensus", "#forecast", "[id*='consensus']", "[id*='forecast']"]) or "—"
+            prev = _cell_text_by_selectors(tr, ["#previous", "[id*='previous']"]) or "—"
+
+            impact_label = "Speech" if is_speech else ("3-Star High" if imp_level == 3 else "2-Star Medium")
+            has_actual = not _is_placeholder_actual(actual)
+            status_label = "Released" if (has_actual or (dt_parsed and dt_parsed <= now_dt_sgt)) else "Upcoming"
+
+            if status_label == "Released":
+                if has_actual:
+                    metrics = f"Act: {actual} | Cons: {cons} | Prev: {prev}"
+                elif is_speech:
+                    metrics = "Act: Remarks Delivered | Cons: — | Prev: —"
+                else:
+                    metrics = f"Act: PENDING_LOOKUP | Cons: {cons} | Prev: {prev}"
+            else:
+                metrics = f"Cons: {cons} | Prev: {prev}"
+
+            te_events.append({
+                "day_of_week": ev_date.strftime("%a"),
+                "date": ev_date.strftime("%Y-%m-%d"),
+                "time_sgt": dt_parsed.strftime("%H:%M SGT") if dt_parsed else "TBD",
+                "country": country_code,
+                "impact": impact_label,
+                "status": status_label,
+                "event": title,
+                "actual_cons_prev": metrics
+            })
+    except Exception as e:
+        print(f"Trading Economics calendar scrape note: {e}")
+
+    print(f"Trading Economics scraper loaded {len(te_events)} Mon–Sun events.")
+    return te_events
+
+def merge_te_actuals_into_calendar(base_events: list, te_events: list) -> list:
+    """Updates base events with freshly scraped Trading Economics Actuals and appends missing TE releases."""
+    merged = [dict(e) for e in (base_events or [])]
+    if not te_events:
+        return merged
+
+    for te in te_events:
+        te_norm, te_toks = _norm_event_tokens(te.get("event", ""))
+        te_min = _time_sgt_to_mins(te.get("time_sgt", ""))
+        te_act, te_cons, te_prev = _parse_metric_fields(te.get("actual_cons_prev", ""))
+        te_has_real_act = not _is_placeholder_actual(te_act)
+
+        matched_idx = None
+        for idx, b in enumerate(merged):
+            if b.get("date") != te.get("date") or b.get("country") != te.get("country"):
+                continue
+            b_norm, b_toks = _norm_event_tokens(b.get("event", ""))
+            if ("core" in b_toks) != ("core" in te_toks):
+                continue
+            if ("mom" in b_toks and "yoy" in te_toks) or ("yoy" in b_toks and "mom" in te_toks):
+                continue
+            if ("qoq" in b_toks and "yoy" in te_toks) or ("yoy" in b_toks and "qoq" in te_toks):
+                continue
+            if not (b_norm == te_norm or len(b_toks & te_toks) >= 2):
+                continue
+            b_min = _time_sgt_to_mins(b.get("time_sgt", ""))
+            if b_min is not None and te_min is not None and abs(b_min - te_min) > 60:
+                continue
+            matched_idx = idx
+            break
+
+        if matched_idx is not None:
+            target = merged[matched_idx]
+            b_act, b_cons, b_prev = _parse_metric_fields(target.get("actual_cons_prev", ""))
+            if te_has_real_act and (_is_placeholder_actual(b_act) or b_act != te_act):
+                final_cons = te_cons if (te_cons and te_cons != "—") else (b_cons or "—")
+                final_prev = te_prev if (te_prev and te_prev != "—") else (b_prev or "—")
+                target["status"] = "Released"
+                target["actual_cons_prev"] = f"Act: {te_act} | Cons: {final_cons} | Prev: {final_prev}"
+            elif te.get("status") == "Released" and target.get("status") != "Released":
+                target["status"] = "Released"
+                if _is_placeholder_actual(b_act) and te_act:
+                    target["actual_cons_prev"] = f"Act: {te_act} | Cons: {b_cons or te_cons or '—'} | Prev: {b_prev or te_prev or '—'}"
+        else:
+            merged.append(dict(te))
+
+    merged.sort(key=lambda e: (
+        e.get("date", "9999-99-99"),
+        "23:59" if "TBD" in e.get("time_sgt", "") else e.get("time_sgt", "23:59"),
+        e.get("country", ""),
+        e.get("event", "")
+    ))
+    return merged
 
 def fetch_raw_rss_and_direct_calendar():
-    """Fetches macro RSS headlines AND structured weekly calendar feed (Monday-Sunday)."""
+    """Fetches macro RSS headlines, FF weekly JSON feed, and live Trading Economics calendar actuals."""
     articles = []
     for feed_info in RSS_SOURCES:
         try:
@@ -754,8 +1130,7 @@ def fetch_raw_rss_and_direct_calendar():
         "KRW": "KR",
         "SGD": "SG",
         "GBP": "GB",
-        "CAD": "CA",
-        "IDR": "ID"
+        "CAD": "CA"
     }
     now_dt_sgt = datetime.datetime.now(ZoneInfo("Asia/Singapore"))
     week_info = get_current_week_mon_sun()
@@ -790,7 +1165,10 @@ def fetch_raw_rss_and_direct_calendar():
                 cons = item.get("forecast", "").strip() or "—"
                 prev = item.get("previous", "").strip() or "—"
                 if status_label == "Released":
-                    metrics = f"Act: {act or 'TBD'} | Cons: {cons} | Prev: {prev}"
+                    if is_speech and not act:
+                        metrics = "Act: Remarks Delivered | Cons: — | Prev: —"
+                    else:
+                        metrics = f"Act: {act or 'PENDING_LOOKUP'} | Cons: {cons} | Prev: {prev}"
                 else:
                     metrics = f"Cons: {cons} | Prev: {prev}"
 
@@ -807,30 +1185,38 @@ def fetch_raw_rss_and_direct_calendar():
     except Exception as e:
         print(f"Weekly JSON calendar feed note: {e}")
 
-    print(f"Direct weekly calendar feed loaded {len(ff_events)} Mon–Sun events.")
-    return articles, ff_events
-
+    te_events = scrape_trading_economics_calendar(week_info, now_dt_sgt)
+    merged_events = merge_te_actuals_into_calendar(ff_events, te_events)
+    print(f"Calendar feeds merged: {len(ff_events)} FF + {len(te_events)} TE -> {len(merged_events)} Mon–Sun events.")
+    return articles, merged_events, te_events
 
 # ==============================================================================
 # 4. TWO-STEP GROUNDED FULL-WEEK (MONDAY-SUNDAY) CALENDAR ENRICHMENT
 # ==============================================================================
-def build_weekly_mon_sun_calendar(api_key: str, now_sgt: str, week_info: dict, seed_events: list) -> dict:
-    """Enriches Mon-Sun calendar with actuals, Asia (CN/HK/SG/KR/ID), and speeches without mixing tools + JSON mode."""
+def build_weekly_mon_sun_calendar(api_key: str, now_sgt: str, week_info: dict, seed_events: list, te_events: list = None) -> dict:
+    """Enriches Mon-Sun calendar with live released actuals (TE scrape + Search fallback), Asia, and speeches."""
     client = get_genai_client(api_key)
     days_str = ", ".join(week_info["days_list"])
+    pending_released = [
+        e for e in seed_events
+        if e.get("status") == "Released" and ("PENDING_LOOKUP" in e.get("actual_cons_prev", "") or "TBD" in e.get("actual_cons_prev", ""))
+    ]
 
     search_prompt = f"""
-You are an institutional macro desk economist compiling the COMPLETE weekly economic & central bank calendar for {week_info['week_label']}.
+You are an institutional macro desk economist compiling and updating the COMPLETE weekly economic & central bank calendar for {week_info['week_label']}.
 Current timestamp: {now_sgt}.
 Exact dates in this week (Monday through Sunday): {days_str}.
 
-We already have these baseline events from the weekly calendar feed:
+Baseline events from ForexFactory + Trading Economics direct scrape:
 {json.dumps(seed_events, indent=2)}
 
+Released events currently still needing verified Actual figures:
+{json.dumps(pending_released, indent=2)}
+
 Using Google Search across Trading Economics and Investing.com for {week_info['monday_str']} through {week_info['sunday_str']}:
-1. Verify and fill in any missing **Actual** results for events that have already occurred prior to {now_sgt} (Mon–Sun).
-2. Add any missing 2-Star / 3-Star economic releases and central bank speeches for **CN, HK, SG, KR, FR, ID, US, EA/EU, JP, GB, CA** across **Monday through Sunday** (including weekend releases such as China CPI/PPI or central bank speeches).
-3. Keep every event that already happened earlier in the week — do NOT drop Monday–Friday events.
+1. Verify and fill in exact released **Actual** prints for EVERY economic release whose date & SGT timestamp is at or before {now_sgt} (especially any item marked `PENDING_LOOKUP` or missing an Actual). For completed central bank speeches/statements, record `Act: Remarks Delivered`.
+2. Add any missing 2-Star / 3-Star economic releases and central bank speeches for **CN, HK, SG, KR, FR, ID, US, EA/EU, JP, GB, CA** across **Monday through Sunday**.
+3. Keep every event that already happened earlier in the week — do NOT drop Monday–Sunday past events.
 List all events chronologically with Date, Day (Mon-Sun), Time in SGT, Country, Impact (3-Star High / 2-Star Medium / Speech), Status (Released / Upcoming), Event Name, and Actual / Consensus / Previous.
 """
 
@@ -863,11 +1249,12 @@ Current time: {now_sgt}.
 
 RULES:
 - Preserve ALL events from Monday (`Mon`) through Sunday (`Sun`), including all already-released Monday–Sunday events!
+- Sort chronologically by `date` and `time_sgt`.
 - Deduplicate identical releases.
 - Allowed country codes ONLY: `US`, `CN`, `HK`, `EA/EU`, `JP`, `KR`, `SG`, `FR`, `GB`, `CA`, `ID`.
 - Allowed impact values ONLY: `3-Star High`, `2-Star Medium`, `Speech`.
-- Allowed status values ONLY: `Released`, `Upcoming`.
-- Format `actual_cons_prev` as `"Act: X | Cons: Y | Prev: Z"` for `Released` events and `"Cons: Y | Prev: Z"` for `Upcoming` events.
+- Allowed status values ONLY: `Released` (if timestamp <= {now_sgt}) or `Upcoming` (if timestamp > {now_sgt}).
+- Format `actual_cons_prev` as `"Act: X | Cons: Y | Prev: Z"` for `Released` events (replacing any `PENDING_LOOKUP` with the verified Actual, or `"Remarks Delivered"` for completed speeches) and `"Cons: Y | Prev: Z"` for `Upcoming` events.
 
 BASELINE FEED EVENTS:
 {json.dumps(seed_events, indent=2)}
@@ -892,7 +1279,12 @@ GROUNDED SEARCH ENRICHMENT NOTES:
                 )
                 parsed = json.loads(res_struct.text)
                 if parsed.get("economic_calendar"):
-                    print(f"Weekly calendar ready: {len(parsed['economic_calendar'])} Mon–Sun events populated.")
+                    final_cal = merge_te_actuals_into_calendar(parsed["economic_calendar"], te_events or [])
+                    for ev in final_cal:
+                        if "PENDING_LOOKUP" in ev.get("actual_cons_prev", ""):
+                            ev["actual_cons_prev"] = ev["actual_cons_prev"].replace("PENDING_LOOKUP", "Awaiting Print")
+                    parsed["economic_calendar"] = final_cal
+                    print(f"Weekly calendar ready: {len(final_cal)} Mon–Sun events populated.")
                     return parsed
             except errors.APIError as e:
                 if e.code in (429, 500, 502, 503, 504):
@@ -904,11 +1296,16 @@ GROUNDED SEARCH ENRICHMENT NOTES:
                 print(f"Calendar structuring note ({model_name}): {e}")
                 time.sleep(2)
 
-    return {
-        "calendar_weekly_summary": f"Full Monday–Sunday schedule for {week_info['week_label']} ({len(seed_events)} tracked releases and speeches).",
-        "economic_calendar": seed_events
-    }
+    cleaned_seed = []
+    for ev in merge_te_actuals_into_calendar(seed_events, te_events or []):
+        ev_copy = dict(ev)
+        ev_copy["actual_cons_prev"] = ev_copy["actual_cons_prev"].replace("PENDING_LOOKUP", "Awaiting Print")
+        cleaned_seed.append(ev_copy)
 
+    return {
+        "calendar_weekly_summary": f"Full Monday–Sunday schedule for {week_info['week_label']} ({len(cleaned_seed)} tracked releases and speeches).",
+        "economic_calendar": cleaned_seed
+    }
 
 # ==============================================================================
 # 5. MAIN CROSS-ASSET DESK SYNTHESIS
@@ -966,12 +1363,11 @@ RAW MARKET SNAPSHOT:
 
     raise RuntimeError(f"All models failed after retries. Last error: {last_error}")
 
-
 # ==============================================================================
-# 6. BUILD REPORT & GITHUB PAGES STATIC SITE (public/index.html)
+# 6. BUILD REPORT & STANDALONE STATIC HTML (GITHUB PAGES)
 # ==============================================================================
 def build_report():
-    api_key = os.environ.get("GEMINI_API_KEY")
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY environment variable. Add it in GitHub Repo Settings -> Secrets and variables -> Actions.")
 
@@ -980,10 +1376,10 @@ def build_report():
     print(f"[{now_sgt}] Building GHAM Daily Market Brief ({week_info['week_label']})...")
 
     us_eq_out = []
-    for name, sym in US_EQUITIES.items():
-        q = get_quote_data(sym, decimals=2, include_intraday_low=True)
+    for name, meta in US_EQUITIES.items():
+        q = get_quote_data(meta["symbol"], decimals=2, include_intraday_low=True)
         if q:
-            us_eq_out.append({"name": name, **q})
+            us_eq_out.append({"name": name, "code": meta["code"], **q})
 
     global_eq_out = fetch_global_equities_all(api_key=api_key)
 
@@ -1005,14 +1401,15 @@ def build_report():
     us_10y_row = next((r for r in treasury_table if r["tenor"] == "10Y"), None)
     sovereigns_live = fetch_global_sovereign_10y(api_key=api_key, us_10y_row=us_10y_row)
     fred_prints = fetch_fred_macro_prints(api_key=api_key)
-    holidays_list = get_upcoming_holidays()
-    raw_articles, seed_cal_events = fetch_raw_rss_and_direct_calendar()
+    holidays_list, trading_holidays_map = get_upcoming_holidays_and_trading_map()
+    raw_articles, seed_cal_events, te_cal_events = fetch_raw_rss_and_direct_calendar()
 
     weekly_cal_data = build_weekly_mon_sun_calendar(
         api_key=api_key,
         now_sgt=now_sgt,
         week_info=week_info,
-        seed_events=seed_cal_events
+        seed_events=seed_cal_events,
+        te_events=te_cal_events
     )
 
     raw_snapshot = {
@@ -1040,6 +1437,7 @@ def build_report():
         "week_label": week_info["week_label"],
         "trading_holidays": holidays_list,
         "fred_macro_prints": fred_prints,
+        "trading_holidays_map": trading_holidays_map,
         "us_equities": us_eq_out,
         "global_equities": global_eq_out,
         "g10_fx": g10_fx_out,
@@ -1215,6 +1613,10 @@ def build_report():
               <h3 class="text-base font-semibold text-white">Treasury Curve & Moves</h3>
               <p class="text-xs text-gray-400">Yesterday vs. Today & WoW shift (bps) across 1M–30Y tenors</p>
             </div>
+            <div id="treasuryMeta" class="text-right text-[10px] text-gray-500 mono">
+              <div id="treasuryMetaLine1"></div>
+              <div id="treasuryMetaLine2"></div>
+            </div>
           </div>
           <div class="overflow-x-auto">
             <table class="w-full text-xs text-left">
@@ -1387,6 +1789,7 @@ def build_report():
       "SG": { flaticon: "https://cdn-icons-png.flaticon.com/512/197/197496.png", iso2: "sg" },
       "CN": { flaticon: "https://cdn-icons-png.flaticon.com/512/197/197375.png", iso2: "cn" },
       "HK": { flaticon: "https://cdn-icons-png.flaticon.com/512/197/197570.png", iso2: "hk" },
+      "TW": { flaticon: "https://cdn-icons-png.flaticon.com/512/197/197557.png", iso2: "tw" },
       "DE": { flaticon: "https://cdn-icons-png.flaticon.com/512/197/197571.png", iso2: "de" },
       "KR": { flaticon: "https://cdn-icons-png.flaticon.com/512/197/197582.png", iso2: "kr" },
       "CA": { flaticon: "https://cdn-icons-png.flaticon.com/512/197/197430.png", iso2: "ca" },
@@ -1400,68 +1803,173 @@ def build_report():
       return `<img src="${entry.flaticon}" onerror="this.onerror=null;this.src='https://flagcdn.com/w40/${entry.iso2}.png'" alt="${code}" class="flag-icon" />`;
     }
 
-    function getMarketClock(timeZone, openH, openM, closeH, closeM) {
-      const now = new Date();
+    function getIndexFlagCode(eq) {
+      if (eq && eq.code) return eq.code;
+      const n = (eq && eq.name ? eq.name : "").toUpperCase();
+      if (n.includes("(HK)") || n.includes("HANG SENG")) return "HK";
+      if (n.includes("(CN)") || n.includes("CSI")) return "CN";
+      if (n.includes("(JP)") || n.includes("NIKKEI")) return "JP";
+      if (n.includes("(KR)") || n.includes("KOSPI")) return "KR";
+      if (n.includes("(SG)") || n.includes("STRAITS")) return "SG";
+      if (n.includes("(TW)") || n.includes("TWSE")) return "TW";
+      if (n.includes("(EU)") || n.includes("STOXX")) return "EA/EU";
+      if (n.includes("(UK)") || n.includes("FTSE")) return "GB";
+      if (n.includes("(DE)") || n.includes("DAX")) return "DE";
+      if (n.includes("(FR)") || n.includes("CAC")) return "FR";
+      return "US";
+    }
+
+    const trdMap = dashboardData.trading_holidays_map || {};
+    const US_HOLIDAY_SET   = new Set(trdMap.US || []);
+    const LDN_HOLIDAY_SET  = new Set(trdMap.LDN || []);
+    const ASIA_HOLIDAY_SET = new Set(trdMap.ASIA || []);
+
+    function getZonedParts(date, timeZone) {
       const parts = new Intl.DateTimeFormat('en-US', {
         timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
         weekday: 'short',
         hour: '2-digit',
         minute: '2-digit',
         second: '2-digit',
         hour12: false
-      }).formatToParts(now);
-
+      }).formatToParts(date);
       const map = {};
-      parts.forEach(p => map[p.type] = p.value);
-      const wd = map.weekday;
-      const h = parseInt(map.hour, 10) % 24;
-      const m = parseInt(map.minute, 10);
-      const s = parseInt(map.second, 10);
+      parts.forEach(p => { map[p.type] = p.value; });
+      return {
+        year: parseInt(map.year, 10),
+        month: parseInt(map.month, 10),
+        day: parseInt(map.day, 10),
+        weekday: map.weekday,
+        hour: parseInt(map.hour, 10) % 24,
+        minute: parseInt(map.minute, 10),
+        second: parseInt(map.second, 10),
+        isoDate: `${map.year}-${map.month}-${map.day}`
+      };
+    }
 
-      const isWeekend = (wd === 'Sat' || wd === 'Sun');
-      const nowSec = h * 3600 + m * 60 + s;
-      const openSec = openH * 3600 + openM * 60;
-      const closeSec = closeH * 3600 + closeM * 60;
+    function zonedTimeToUtcMs(year, month, day, hour, minute, second, timeZone) {
+      let utcGuess = Date.UTC(year, month - 1, day, hour, minute, second);
+      for (let i = 0; i < 2; i++) {
+        const p = getZonedParts(new Date(utcGuess), timeZone);
+        const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+        const targetUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+        utcGuess += (targetUtc - asUtc);
+      }
+      return utcGuess;
+    }
 
-      let isOpen = false;
-      let diffSec = 0;
-      let label = "";
+    function addDaysYMD(year, month, day, deltaDays) {
+      const d = new Date(Date.UTC(year, month - 1, day + deltaDays));
+      return {
+        year: d.getUTCFullYear(),
+        month: d.getUTCMonth() + 1,
+        day: d.getUTCDate(),
+        dow: d.getUTCDay(),
+        isoDate: d.toISOString().slice(0, 10),
+        shortLabel: d.toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' })
+      };
+    }
 
-      if (!isWeekend && nowSec >= openSec && nowSec < closeSec) {
-        isOpen = true;
-        diffSec = closeSec - nowSec;
-        label = "Closes in ";
-      } else {
-        isOpen = false;
-        if (!isWeekend && nowSec < openSec) {
-          diffSec = openSec - nowSec;
-        } else {
-          let daysToAdd = 1;
-          if (wd === 'Fri') daysToAdd = 3;
-          else if (wd === 'Sat') daysToAdd = 2;
-          diffSec = (daysToAdd * 86400) - nowSec + openSec;
+    function formatCountdown(diffMs) {
+      const totalSec = Math.max(0, Math.floor(diffMs / 1000));
+      const hh = String(Math.floor(totalSec / 3600)).padStart(2, '0');
+      const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+      const ss = String(totalSec % 60).padStart(2, '0');
+      return `${hh}:${mm}:${ss}`;
+    }
+
+    function getStandardMarketClock(timeZone, openH, openM, closeH, closeM, holidaySet) {
+      const now = new Date();
+      const nowMs = now.getTime();
+      const zp = getZonedParts(now, timeZone);
+      const isWeekend = (zp.weekday === 'Sat' || zp.weekday === 'Sun');
+      const isHoliday = holidaySet.has(zp.isoDate);
+
+      if (!isWeekend && !isHoliday) {
+        const openMs = zonedTimeToUtcMs(zp.year, zp.month, zp.day, openH, openM, 0, timeZone);
+        const closeMs = zonedTimeToUtcMs(zp.year, zp.month, zp.day, closeH, closeM, 0, timeZone);
+        if (nowMs >= openMs && nowMs < closeMs) {
+          return { status: "OPEN", badgeType: "open", text: `Closes in ${formatCountdown(closeMs - nowMs)}` };
         }
-        label = "Opens in ";
+        if (nowMs < openMs) {
+          const todayObj = addDaysYMD(zp.year, zp.month, zp.day, 0);
+          return { status: "CLOSED", badgeType: "closed", text: `Next: ${todayObj.shortLabel} • Opens in ${formatCountdown(openMs - nowMs)}` };
+        }
       }
 
-      const hh = String(Math.floor(diffSec / 3600)).padStart(2, '0');
-      const mm = String(Math.floor((diffSec % 3600) / 60)).padStart(2, '0');
-      const ss = String(diffSec % 60).padStart(2, '0');
-      return { isOpen, text: `${label}${hh}:${mm}:${ss}` };
+      for (let offset = 1; offset <= 21; offset++) {
+        const cand = addDaysYMD(zp.year, zp.month, zp.day, offset);
+        if (cand.dow !== 0 && cand.dow !== 6 && !holidaySet.has(cand.isoDate)) {
+          const nextOpenMs = zonedTimeToUtcMs(cand.year, cand.month, cand.day, openH, openM, 0, timeZone);
+          return { status: "CLOSED", badgeType: "closed", text: `Next: ${cand.shortLabel} • Opens in ${formatCountdown(nextOpenMs - nowMs)}` };
+        }
+      }
+      return { status: "CLOSED", badgeType: "closed", text: "Closed" };
+    }
+
+    function getUS23x5MarketClock(usHolidaySet) {
+      const tz = 'America/New_York';
+      const now = new Date();
+      const nowMs = now.getTime();
+      const zp = getZonedParts(now, tz);
+
+      for (let offset = 0; offset <= 1; offset++) {
+        const cand = addDaysYMD(zp.year, zp.month, zp.day, offset);
+        if (cand.dow !== 0 && cand.dow !== 6 && !usHolidaySet.has(cand.isoDate)) {
+          const prevDay = addDaysYMD(cand.year, cand.month, cand.day, -1);
+          const sessStartMs = zonedTimeToUtcMs(prevDay.year, prevDay.month, prevDay.day, 21, 0, 0, tz);
+          const preMktMs    = zonedTimeToUtcMs(cand.year, cand.month, cand.day, 4, 0, 0, tz);
+          const coreOpenMs  = zonedTimeToUtcMs(cand.year, cand.month, cand.day, 9, 30, 0, tz);
+          const coreCloseMs = zonedTimeToUtcMs(cand.year, cand.month, cand.day, 16, 0, 0, tz);
+          const sessEndMs   = zonedTimeToUtcMs(cand.year, cand.month, cand.day, 20, 0, 0, tz);
+
+          if (nowMs >= sessStartMs && nowMs < sessEndMs) {
+            if (nowMs < preMktMs) {
+              return { status: "OVERNIGHT", badgeType: "extended", text: `Pre-mkt in ${formatCountdown(preMktMs - nowMs)}` };
+            }
+            if (nowMs < coreOpenMs) {
+              return { status: "PRE-MKT", badgeType: "extended", text: `Core in ${formatCountdown(coreOpenMs - nowMs)}` };
+            }
+            if (nowMs < coreCloseMs) {
+              return { status: "OPEN", badgeType: "open", text: `Post-mkt in ${formatCountdown(coreCloseMs - nowMs)}` };
+            }
+            return { status: "POST-MKT", badgeType: "extended", text: `Closes in ${formatCountdown(sessEndMs - nowMs)}` };
+          }
+        }
+      }
+
+      for (let offset = 0; offset <= 21; offset++) {
+        const cand = addDaysYMD(zp.year, zp.month, zp.day, offset);
+        if (cand.dow !== 0 && cand.dow !== 6 && !usHolidaySet.has(cand.isoDate)) {
+          const prevDay = addDaysYMD(cand.year, cand.month, cand.day, -1);
+          const nextOpenMs = zonedTimeToUtcMs(prevDay.year, prevDay.month, prevDay.day, 21, 0, 0, tz);
+          if (nextOpenMs > nowMs) {
+            return { status: "CLOSED", badgeType: "closed", text: `Next: ${cand.shortLabel} • Opens in ${formatCountdown(nextOpenMs - nowMs)}` };
+          }
+        }
+      }
+      return { status: "CLOSED", badgeType: "closed", text: "Closed" };
     }
 
     function updateTimers() {
-      const asia = getMarketClock('Asia/Singapore', 9, 30, 16, 0);
-      const ldn  = getMarketClock('Europe/London', 8, 0, 16, 30);
-      const us   = getMarketClock('America/New_York', 9, 30, 16, 0);
+      const asia = getStandardMarketClock('Asia/Singapore', 9, 30, 16, 0, ASIA_HOLIDAY_SET);
+      const ldn  = getStandardMarketClock('Europe/London', 8, 0, 16, 30, LDN_HOLIDAY_SET);
+      const us   = getUS23x5MarketClock(US_HOLIDAY_SET);
 
       const apply = (idStatus, idTimer, obj) => {
         const stEl = document.getElementById(idStatus);
         const tmEl = document.getElementById(idTimer);
-        stEl.textContent = obj.isOpen ? "OPEN" : "CLOSED";
-        stEl.className = obj.isOpen
-          ? "px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400"
-          : "px-1.5 py-0.5 rounded text-[10px] font-bold bg-gray-800 text-gray-400";
+        stEl.textContent = obj.status;
+        if (obj.badgeType === "open") {
+          stEl.className = "px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400";
+        } else if (obj.badgeType === "extended") {
+          stEl.className = "px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-300";
+        } else {
+          stEl.className = "px-1.5 py-0.5 rounded text-[10px] font-bold bg-gray-800 text-gray-400";
+        }
         tmEl.textContent = obj.text;
       };
       apply('status-asia', 'timer-asia', asia);
@@ -1517,7 +2025,7 @@ def build_report():
         ? holidays.map(h => {
             const code = typeof h === "object" ? h.code : "US";
             const label = typeof h === "object" ? h.label : h;
-            return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 font-medium">${getFlagImg(code)} <span>Holiday: ${label}</span></span>`;
+            return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 font-medium">${getFlagImg(code)} <span>${label}</span></span>`;
           }).join("")
         : `<span class="px-2.5 py-1 rounded-md bg-gray-800/70 text-gray-400">No Major Exchange Holidays Next 7D</span>`;
 
@@ -1569,10 +2077,14 @@ def build_report():
 
       document.getElementById("usEquitiesGrid").innerHTML = (data.us_equities || []).map(eq => {
         const up = eq.pct >= 0;
+        const flagCode = getIndexFlagCode(eq);
         return `
           <div class="p-3 rounded-lg bg-gray-950 border border-gray-800">
-            <div class="text-xs text-gray-400 font-medium truncate">${eq.name}</div>
-            <div class="text-base font-bold text-white mono mt-0.5">${eq.price}</div>
+            <div class="flex items-center gap-1.5 text-xs text-gray-400 font-medium truncate">
+              ${getFlagImg(flagCode)}
+              <span class="truncate">${eq.name}</span>
+            </div>
+            <div class="text-base font-bold text-white mono mt-1">${eq.price}</div>
             <div class="text-xs font-semibold mono ${up ? 'text-emerald-400' : 'text-rose-400'}">${eq.change}</div>
             <div class="mt-2 pt-1.5 border-t border-gray-800/80 text-[11px] text-gray-400 mono">
               <div>Low: <span class="text-gray-200">${eq.intraday_low || '—'}</span> (${eq.low_vs_prev_pct || '—'})</div>
@@ -1656,6 +2168,27 @@ def build_report():
       });
       document.getElementById("curveTakeaway").textContent = ai.yield_curve_takeaway || "";
 
+      const tcRows = data.treasury_curve_table || [];
+      const tcMetaEl = document.getElementById("treasuryMeta");
+      const tcLine1 = document.getElementById("treasuryMetaLine1");
+      const tcLine2 = document.getElementById("treasuryMetaLine2");
+      if (tcMetaEl && tcLine1 && tcLine2 && tcRows.length) {
+        const uniqDates = [...new Set(tcRows.map(r => r.data_date).filter(Boolean))].sort();
+        const uniqSources = [...new Set(tcRows.map(r => r.source).filter(Boolean))];
+        const pulledAt = tcRows.find(r => r.pulled_at)?.pulled_at || "";
+        const dateLabel = uniqDates.length
+          ? (uniqDates.length === 1 ? uniqDates[0] : `${uniqDates[0]} – ${uniqDates[uniqDates.length - 1]}`)
+          : "Unknown";
+        const srcLabel = uniqSources.length ? uniqSources.join(" + ") : "Treasury/FRED";
+        const wowDates = [...new Set(tcRows.map(r => r.wow_date).filter(Boolean))].sort();
+        const ystdDates = [...new Set(tcRows.map(r => r.ystd_date).filter(Boolean))].sort();
+
+        tcLine1.textContent = `Data as of ${dateLabel} • ${srcLabel}`;
+        tcLine2.textContent = pulledAt ? `Pulled ${pulledAt}` : "";
+        if (ystdDates.length || wowDates.length) {
+          tcMetaEl.title = `Prior close: ${ystdDates[ystdDates.length - 1] || "—"} | WoW ref: ${wowDates[0] || "—"}`;
+        }
+      }
       document.getElementById("treasuryTableBody").innerHTML = curveRows.map(r => {
         const hasChg = Number.isFinite(r.chg_bps);
         const hasWow = Number.isFinite(r.wow_bps);
@@ -1717,14 +2250,19 @@ def build_report():
 
       document.getElementById("globalEquitiesGrid").innerHTML = (data.global_equities || []).map(eq => {
         const up = eq.pct >= 0;
+        const flagCode = getIndexFlagCode(eq);
         return `
           <div class="p-3 rounded-lg bg-gray-950 border border-gray-800 min-w-0">
-            <div class="text-xs text-gray-400 font-medium leading-snug break-words">${eq.name}</div>
+            <div class="flex items-center gap-1.5 text-xs text-gray-400 font-medium leading-snug">
+              ${getFlagImg(flagCode)}
+              <span class="break-words">${eq.name}</span>
+            </div>
             <div class="text-sm font-bold text-white mono mt-1">${eq.price}</div>
             <div class="text-xs font-semibold mono mt-0.5 ${up ? 'text-emerald-400' : 'text-rose-400'}">${eq.change}</div>
           </div>
         `;
       }).join("");
+
       document.getElementById("globalEqInsights").textContent = ai.global_equities_insights || "";
 
       document.getElementById("calWeeklySummary").textContent = ai.calendar_weekly_summary || "";
@@ -1745,11 +2283,22 @@ def build_report():
       renderNews();
     }
 
+    function parseEventSgtEpochMs(dateStr, timeSgtStr) {
+      if (!dateStr) return null;
+      const dParts = dateStr.split("-").map(Number);
+      if (dParts.length !== 3 || dParts.some(isNaN)) return null;
+      const m = (timeSgtStr || "").match(/(\d{1,2}):(\d{2})/);
+      const hh = m ? parseInt(m[1], 10) : 23;
+      const mm = m ? parseInt(m[2], 10) : 59;
+      return zonedTimeToUtcMs(dParts[0], dParts[1], dParts[2], hh, mm, 0, 'Asia/Singapore');
+    }
+
     function renderCalendar() {
       const events = (dashboardData.ai && dashboardData.ai.economic_calendar) || [];
       const dFilter = document.getElementById("calDayFilter").value;
       const cFilter = document.getElementById("calCountryFilter").value;
       const iFilter = document.getElementById("calImpactFilter").value;
+      const nowMs = Date.now();
 
       const filtered = events.filter(e => {
         const matchD = dFilter === "ALL" || e.day_of_week === dFilter;
@@ -1776,11 +2325,15 @@ def build_report():
           : e.impact === "Speech"
           ? "bg-purple-500/20 text-purple-300 border-purple-500/30"
           : "bg-amber-500/20 text-amber-300 border-amber-500/30";
-        const isReleased = e.status === "Released";
+        const evEpoch = parseEventSgtEpochMs(e.date, e.time_sgt);
+        const isReleased = e.status === "Released" || (evEpoch !== null && evEpoch <= nowMs);
         const statusPill = isReleased
           ? `<span class="ml-1.5 px-1.5 py-0.2 rounded text-[10px] bg-slate-800 text-slate-300 border border-slate-700">Released</span>`
           : `<span class="ml-1.5 px-1.5 py-0.2 rounded text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">Upcoming</span>`;
-        const metricsText = e.actual_cons_prev || e.consensus_prev || "—";
+        let metricsText = e.actual_cons_prev || e.consensus_prev || "—";
+        if (isReleased && !metricsText.startsWith("Act:")) {
+          metricsText = `Act: Awaiting Sync | ${metricsText}`;
+        }
 
         return `
           <tr class="hover:bg-gray-900/60">
@@ -1835,11 +2388,12 @@ def build_report():
     safe_json_payload = json.dumps(final_payload).replace("</", "<\\/")
     html_out = html_template.replace("__MARKET_DATA_JSON__", safe_json_payload)
 
+    with open("public/dashboard.html", "w", encoding="utf-8") as f:
+        f.write(html_out)
     with open("public/index.html", "w", encoding="utf-8") as f:
         f.write(html_out)
 
-    print("Saved public/market_data.json and public/index.html successfully!")
-
+    print("Saved public/market_data.json, public/dashboard.html, and public/index.html successfully!")
 
 if __name__ == "__main__":
     build_report()
